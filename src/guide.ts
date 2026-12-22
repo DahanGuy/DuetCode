@@ -10,9 +10,9 @@ Before you can work you need a session:
 3. Call load_session or create_session. The first call only describes what will happen and returns a confirmation code. Show that to the user, and call again with the code only after they agree.
 4. The result holds the full guide for the session. Read it before doing anything else. get_guide returns it again.
 
-Loading gives this chat a duetcode_session value. Pass it with every later call. Other chats have their own sessions and values: never use one that did not come from a load in this chat.
+Loading gives this chat a duetcode_session value for that session. Pass it with every call for that session. Other chats have their own sessions and values: never use one that did not come from a load in this chat.
 
-One chat works in one session. Once this chat has a session, never create or load a different one, even if asked. Tell the user to start a new chat for that.`;
+This chat can switch sessions when the user asks: load or create the other one the same way, and use its value from then on. Each session has its own folder, permission mode, tools, skills and rules, so follow the guide of the session you are using. Values of sessions loaded earlier in this chat keep working, so going back needs no new load.`;
 
 export function sessionGuide(harness: Harness, handle: string, approvals: 'chat' | 'local', disabledHooks: string[]): string {
   const typed = harness.commands.filter((c) => !(c.builtin && c.name in BLOCKED_COMMANDS));
@@ -51,7 +51,7 @@ Skills are listed under "Session context". When one fits the task, call the Skil
 - Commands: ${typed.map((c) => `/${c.name}`).join(', ')}
 
 ## Session
-rename_session names this session. get_session shows its earlier messages. This chat stays in this session; another one needs a new chat. If a call says the duetcode_session is not known, call load_session with the session id above.
+rename_session names this session. get_session shows its earlier messages. If the user wants another session, use load_session or create_session. This one stays loaded, and its duetcode_session keeps working. If a call says the duetcode_session is not known, call load_session with the session id above.
 
 ## Session context
 What follows is what Claude Code itself loads for this folder: the environment, CLAUDE.md files, skills and session hooks. Where it speaks of "Claude Code" or "the terminal", that is the harness you are using.

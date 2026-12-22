@@ -31,7 +31,7 @@ interface Definition {
   run: (args: any) => Promise<CallToolResult>;
 }
 
-const HANDLE = z.string().describe('The duetcode_session value this chat got when it loaded its session.');
+const HANDLE = z.string().describe('The duetcode_session value this chat got when it loaded the session to use.');
 
 /** Everything Duet can reach. Chats share the server and are told apart by their session handle. */
 export class App {
@@ -164,18 +164,18 @@ export class App {
       return text(`${describeSession(info)}\n\n${lines.length} message(s) in total.\n\n${shown.join('\n\n')}`);
     });
 
-    this.define('create_session', "Create a new Claude Code session in an existing folder and load it into this chat. Not for a chat that already has a session. If the user did not name a folder, ask for the full path first. Cannot create folders. Needs the user's confirmation.", z.object({
+    this.define('create_session', "Create a new Claude Code session in an existing folder and load it into this chat. Also switches a chat that already has a session. If the user did not name a folder, ask for the full path first. Cannot create folders. Needs the user's confirmation.", z.object({
       folder: z.string().describe('Absolute path the user gave. It must exist.'),
       name: z.string().trim().min(1).max(200).optional(),
       permission_mode: mode,
       confirmation_code: confirmation,
     }), 'danger', async ({ folder, name, permission_mode, confirmation_code }) => {
       const cwd = existingFolder(folder);
-      const plan = `Create a new Claude Code session${name ? ` named "${name}"` : ''}\nFolder: ${cwd}\nPermission mode: ${permission_mode ?? "the user's default"}${trustNote(cwd)}${await hooksNote(cwd)}${ONE_SESSION}`;
+      const plan = `Create a new Claude Code session${name ? ` named "${name}"` : ''}\nFolder: ${cwd}\nPermission mode: ${permission_mode ?? "the user's default"}${trustNote(cwd)}${await hooksNote(cwd)}`;
       return (await this.confirm(plan, confirmation_code, `create ${JSON.stringify([cwd, name, permission_mode])}`)) ?? this.load({ cwd, name, permissionMode: permission_mode as PermissionMode | undefined });
     });
 
-    this.define('load_session', "Load an existing Claude Code session into this chat. Not for a chat that already has a different session. Needs the user's confirmation.", z.object({
+    this.define('load_session', "Load an existing Claude Code session into this chat. Also switches a chat that already has a different session. Needs the user's confirmation.", z.object({
       session_id: z.string(),
       permission_mode: mode,
       confirmation_code: confirmation,
@@ -185,7 +185,7 @@ export class App {
       const cwd = existingFolder(info.cwd);
       const joined = this.sessions.bySessionId(session_id);
       const recent = joined ? '\nNote: it is already loaded in DuetCode, maybe by another chat. This chat would share it.' : Date.now() - info.lastModified < 2 * 60_000 ? '\nWarning: it was active in the last two minutes. If it is open elsewhere, close it there first, or the two will conflict.' : '';
-      const plan = `Continue this Claude Code session:\n${describeSession(info)}\nPermission mode: ${permission_mode ?? "the user's default"}${recent}${trustNote(cwd)}${await hooksNote(cwd)}${ONE_SESSION}`;
+      const plan = `Continue this Claude Code session:\n${describeSession(info)}\nPermission mode: ${permission_mode ?? "the user's default"}${recent}${trustNote(cwd)}${await hooksNote(cwd)}`;
       // The age of the session changes between the two calls; the code must not depend on it.
       const action = `load ${session_id} ${permission_mode ?? ''}`;
       return (await this.confirm(plan, confirmation_code, action)) ?? this.load({ cwd, resume: session_id, permissionMode: permission_mode as PermissionMode | undefined });
@@ -332,8 +332,6 @@ function trustNote(folder: string): string {
     ? ''
     : '\nWarning: the user has not trusted this folder in Claude Code yet. Loading it runs the hooks and may start the MCP servers its files define. Go ahead only if they trust its contents.';
 }
-
-const ONE_SESSION = '\n\n(For you, not the user: a chat works in one session only. If this chat already has a different one, do not go on. Tell the user to start a new chat for this.)';
 
 async function hooksNote(folder: string): Promise<string> {
   const hooks = await disabledHooks(folder);

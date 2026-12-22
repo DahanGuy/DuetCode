@@ -129,6 +129,7 @@ test('drives a session end to end over MCP', async () => {
   const otherHandle = secondGuide.text.match(/dc_\w+/)[0];
   assert.notEqual(otherHandle, handle);
   assert.match((await call('Bash', { duetcode_session: otherHandle, command: 'pwd', description: 'x' })).text, /\/other/);
+  assert.match((await call('Bash', { command: 'pwd', description: 'x' })).text, /\/project/, 'the first session still works after switching');
   assert.match((await call('mcp__echo__shout', { duetcode_session: otherHandle, text: 'x' })).text, /Unknown tool/);
   const overview = await call('status', { duetcode_session: undefined });
   assert.match(overview.text, /\/other/);

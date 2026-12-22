@@ -50,13 +50,13 @@ Run `npm start -- --help` for all options.
 
 ### Several sessions
 
-Each Duet chat works in its own session, and one DuetCode process serves them all at the same time. For another session, start a new chat.
+One DuetCode process serves several sessions at the same time, for one chat or many. Ask Duet to load or create another session at any point. You confirm every load, and the sessions the chat loaded before stay usable, so going back needs no new load.
 
-When a chat loads a session it gets a private value, `duetcode_session`, that Duet passes with every call. MCP does not tell a server which chat is calling, so this is how chats are kept apart. That a chat stays in its first session is an instruction to Duet, backed by the confirmation you give for every load. DuetCode cannot enforce it, so say no if a chat that already has a session asks to load a different one.
+When a chat loads a session it gets a private value for it, `duetcode_session`, that Duet passes with every call. MCP does not tell a server which chat is calling, so this is how chats and sessions are kept apart.
 
 Each session is its own Claude Code process. A session unused for an hour (`--idle`) is suspended, and so is the one unused longest when more than 8 (`--max-sessions`) would run. The next call resumes it. Sessions with a running call, an open permission request or a background task are not suspended. "Do not ask again" approvals end with a suspension.
 
-After DuetCode restarts, each chat has to load its session again.
+After DuetCode restarts, each chat has to load its sessions again.
 
 You can continue the session later in the terminal with `claude --resume`. Do not have it open in both places at once.
 
