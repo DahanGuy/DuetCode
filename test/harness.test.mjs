@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { LOOP_EVENTS, sandbox, textOf } from './helpers.mjs';
+
+let box, Harness, claudePath, harness;
+const start = (extra = {}) => Harness.start({ claudePath, cwd: box.project, allowBypass: false, waitMs: 5_000, log: () => {}, ...extra });
+
+before(async () => {
+  box = await sandbox();
+  ({ Harness } = await import('../dist/harness.js'));
+  claudePath = (await import('../dist/claude.js')).findClaude();
+  harness = await start({ name: 'First name' });
+});
+after(() => { harness?.close(); box.cleanup(); });
+
+test('loads the session context, tools and commands', () => {
+  assert.match(harness.context, /PINEAPPLE/);
+  assert.match(harness.context, /greet: Greets someone/);
+  assert.doesNotMatch(harness.context, /You are powered by/);
+  const names = harness.tools.map((tool) => tool.name);
+  for (const name of ['Bash', 'Read', 'Edit', 'Write', 'Skill', 'mcp__echo__shout']) assert.ok(names.includes(name), name);
+  for (const name of ['Agent', 'WebSearch', 'AskUserQuestion', 'Workflow']) assert.ok(!names.includes(name), name);
+});
+
+test('runs allowed tools, enforces deny rules, asks for the rest', async () => {
+  const echo = await harness.callTool('Bash', { command: 'echo hello', description: 'x' });
+  assert.equal(echo.kind, 'done');
+  assert.match(textOf(echo), /hello/);
+
+  const denied = await harness.callTool('Bash', { command: 'rm nothing', description: 'x' });
+  assert.equal(denied.isError, true);
+  assert.match(textOf(denied), /denied/);
+
+  const target = join(box.project, 'made');
+  const ask = await harness.callTool('Bash', { command: `touch ${target}`, description: 'x' });
+  assert.equal(ask.kind, 'permission');
+  assert.equal(existsSync(target), false);
+  await assert.rejects(harness.callTool('Read', { file_path: target }), /still open/);
+  const refused = await harness.resolvePermission(ask.ask.id, 'deny', 'not now');
+  assert.match(textOf(refused), /not now/);
+  assert.equal(existsSync(target), false);
+
+  const again = await harness.callTool('Bash', { command: `touch ${target}`, description: 'x' });
+  await harness.resolvePermission(again.ask.id, 'allow');
+  assert.equal(existsSync(target), true);
+});
+
+test('runs MCP tools and remembers a session approval', async () => {
+  const first = await harness.callTool('mcp__echo__shout', { text: 'hey' });
+  assert.equal(first.kind, 'permission');
+  assert.match(textOf(await harness.resolvePermission(first.ask.id, 'allow_session')), /HEY/);
+  assert.match(textOf(await harness.callTool('mcp__echo__shout', { text: 'you' })), /YOU/);
+});
+
+test('refuses hidden tools', async () => {
+  await assert.rejects(harness.callTool('Agent', { prompt: 'x' }), /subagents are disabled/);
+});
+
+test('a skill that forks a subagent is stopped before the API', async () => {
+  const before = box.seen.length;
+  let outcome = await harness.callTool('Skill', { skill: 'forked' });
+  if (outcome.kind === 'permission') outcome = await harness.resolvePermission(outcome.ask.id, 'allow');
+  assert.match(textOf(outcome), /carry out its instructions yourself[\s\S]*Do things\./);
+  assert.equal(box.seen.slice(before).filter((r) => r.body.tools?.length).length, 0);
+});
+
+test('runs prompt, user-only and local commands', async () => {
+  const greet = await harness.runCommand('greet', 'Ann');
+  assert.match(textOf(greet.outcome), /Say hello to Ann politely/);
+  const example = await harness.runCommand('example', 'example_works');
+  assert.equal(example.kind, 'prompt');
+  assert.match(example.text, /Example ran with: example_works. Shell: hi/);
+  const context = await harness.runCommand('context', '');
+  assert.equal(context.kind, 'output');
+  assert.match(context.text, /token/i);
+  await assert.rejects(harness.runCommand('clear', ''), /not available/);
+  await assert.rejects(harness.runCommand('nope', ''), /no \/nope command/);
+  assert.match(textOf(await harness.callTool('Bash', { command: 'echo after', description: 'x' })), /after/);
+});
+
+test('cancels a waiting call and keeps working', async () => {
+  const call = await harness.callTool('Bash', { command: 'touch never', description: 'x' });
+  assert.equal(call.kind, 'permission');
+  await harness.cancel();
+  assert.equal((await harness.waitForCall(call.callId)).isError, true);
+  assert.match(textOf(await harness.callTool('Bash', { command: 'echo alive', description: 'x' })), /alive/);
+});
+
+test('moves a long command to the background', async () => {
+  let call = await harness.callTool('Bash', { command: 'echo a; sleep 12', description: 'x' });
+  if (call.kind === 'permission') call = await harness.resolvePermission(call.ask.id, 'allow');
+  assert.equal(call.kind, 'done');
+  assert.match(textOf(call), /background/);
+});
+
+test('serializes parallel calls', async () => {
+  const all = await Promise.all([1, 2, 3].map((n) => harness.callTool('Bash', { command: `echo n${n}`, description: 'x' })));
+  assert.deepEqual(all.map((r) => textOf(r).slice(0, 2)), ['n1', 'n2', 'n3']);
+});
+
+test('tool hooks ran and agent-loop hooks did not', () => {
+  const ran = new Set(box.hooks());
+  for (const event of ['SessionStart', 'PreToolUse', 'PostToolUse', 'PermissionRequest']) assert.ok(ran.has(event), event);
+  for (const event of LOOP_EVENTS) assert.ok(!ran.has(event), event);
+});
+
+test('nothing but token counts reached the API', () => {
+  assert.deepEqual(box.seen.filter((r) => !r.url.includes('count_tokens')).map((r) => r.url), []);
+});
+
+test('renames, then resumes the same session with its context', async () => {
+  await harness.rename('Second name');
+  const id = harness.sessionId;
+  harness.close();
+  const { getSessionInfo } = await import('@anthropic-ai/claude-agent-sdk');
+  assert.equal((await getSessionInfo(id)).customTitle, 'Second name');
+  harness = await start({ resume: id });
+  assert.equal(harness.sessionId, id);
+  assert.match(harness.context, /PINEAPPLE/);
+  assert.match(harness.context, /greet: Greets someone/);
+  assert.match(textOf(await harness.callTool('Bash', { command: 'echo resumed', description: 'x' })), /resumed/);
+  for (const event of LOOP_EVENTS) assert.ok(!box.hooks().includes(event), event);
+});
+
+test('a resumed terminal session gets its own system prompt and the full history', async () => {
+  const id = harness.sessionId;
+  harness.close();
+  const before = box.seen.length;
+  await new Promise((resolve) => spawn(claudePath, ['-p', '--resume', id, 'hi'], { cwd: box.project, stdio: 'ignore' }).on('exit', resolve));
+  const request = box.seen.slice(before).find((r) => r.body.tools?.length);
+  assert.doesNotMatch(JSON.stringify(request.body.system), /DUETCODE-MAIN-LOOP/);
+  assert.match(JSON.stringify(request.body.messages), /echo resumed/);
+});
