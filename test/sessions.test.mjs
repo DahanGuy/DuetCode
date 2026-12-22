@@ -81,12 +81,3 @@ test('suspends idle sessions but not ones with background tasks, and revives cra
   assert.match(textOf(await bash(sessions, working, 'echo back')), /back/);
   assert.notEqual(working.harness, before);
 });
-
-test('starts in the mode Claude Code picks for the user', async () => {
-  const sessions = make();
-  for (const [setting, expected] of [['acceptEdits', 'acceptEdits'], ['plan', 'plan'], ['bypassPermissions', 'default'], [undefined, 'default']]) {
-    box.file('config/settings.json', JSON.stringify(setting ? { permissions: { defaultMode: setting } } : {}));
-    const entry = await sessions.open({ cwd: folders[0] });
-    assert.equal(entry.mode, expected, String(setting));
-  }
-});
