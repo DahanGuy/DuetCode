@@ -58,7 +58,8 @@ export function isTrusted(folder: string): boolean {
     const config = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(homedir(), '.claude.json');
     const projects = JSON.parse(readFileSync(config, 'utf8')).projects ?? {};
     for (let dir = folder; ; dir = dirname(dir)) {
-      if (projects[dir]?.hasTrustDialogAccepted) return true;
+      // On Windows, Claude Code stores the paths with forward slashes.
+      if ([dir, dir.replaceAll('\\', '/')].some((key) => projects[key]?.hasTrustDialogAccepted)) return true;
       if (dir === dirname(dir)) return false;
     }
   } catch {
