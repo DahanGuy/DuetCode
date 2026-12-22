@@ -67,6 +67,7 @@ export class Harness {
   private resultCount = 0;
   private lastError = '';
   private localOutput: string[] = [];
+  private requestedMode: PermissionMode | undefined;
   private keepHooksForSkillShell = false;
   private backgroundTasks = 0;
   private readonly startInfo = new Map<string, { callId: string | undefined; type: string; description: string }>();
@@ -98,7 +99,7 @@ export class Harness {
     const upstream = (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
     const gateway = new Gateway(upstream, options.log);
     const harness = new Harness(options, gateway);
-    if (!options.permissionMode) harness.mode = defaultMode(settings, options.allowBypass);
+    harness.requestedMode = options.permissionMode ?? startMode(settings, options.allowBypass);
     harness.keepHooksForSkillShell = Boolean((settings.effective.hooks as Record<string, unknown> | undefined)?.PreSkillShellCommand);
     try {
       await harness.boot(await gateway.listen());
@@ -145,7 +146,7 @@ export class Harness {
         settings: { env: loopEnv },
         settingsDelivery: 'initialize', // over stdin: the gateway URL holds a secret
         env: { ...env, ...loopEnv },
-        permissionMode: this.mode,
+        ...(this.requestedMode ? { permissionMode: this.requestedMode } : {}),
         allowDangerouslySkipPermissions: options.allowBypass,
         disallowedTools: DISALLOWED_TOOLS,
         hooks: { PostToolBatch: [{ hooks: [async (input) => { await this.beforeNextRequest(input.agent_id); return {}; }] }] },
@@ -837,10 +838,13 @@ const OPEN_FAILED =
   'Claude Code never contacted DuetCode\'s local gateway. A managed setting may pin ANTHROPIC_BASE_URL, which DuetCode cannot work with.';
 const NOT_A_SKILL = /<tool_use_error>.*(disable-model-invocation|built-in CLI command|via the Skill tool|not a prompt-based|Unknown skill|cannot be used with Skill)/is;
 
-function defaultMode(settings: Awaited<ReturnType<typeof resolveSettings>>, allowBypass: boolean): PermissionMode {
-  const mode = filterEscalatingDefaultMode(settings).permissions?.defaultMode as string | undefined;
-  if (!mode || mode === 'manual' || (mode === 'bypassPermissions' && !allowBypass)) return 'default';
-  return mode as PermissionMode;
+/**
+ * The mode to ask Claude Code for when the user named none: normally nothing, so that it picks the
+ * user's own default. That is not always in a settings file; for some accounts it is auto mode.
+ */
+function startMode(settings: Awaited<ReturnType<typeof resolveSettings>>, allowBypass: boolean): PermissionMode | undefined {
+  const mode = filterEscalatingDefaultMode(settings).permissions?.defaultMode;
+  return mode === 'bypassPermissions' && !allowBypass ? 'default' : undefined;
 }
 
 function withLoopback(value: string | undefined): string {

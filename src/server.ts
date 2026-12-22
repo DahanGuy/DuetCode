@@ -9,7 +9,7 @@ import { INSTRUCTIONS, sessionGuide, subagentGuide, taskPrompt } from './guide.j
 import { disabledHooks, type Harness, type Outcome } from './harness.js';
 import { blocksText, isActive, type PermissionAsk, type Subagent } from './lane.js';
 import { BLOCKED_COMMANDS, isReadOnlyTool } from './policy.js';
-import { Sessions, type Target } from './sessions.js';
+import { Sessions, type Loaded, type Target } from './sessions.js';
 
 export interface AppOptions {
   claudePath: string;
@@ -153,7 +153,13 @@ export class App {
       limit: z.number().int().min(1).max(100).default(20),
       offset: z.number().int().min(0).default(0),
     }), 'read', async ({ folder, search, limit, offset }) => {
-      const all = await listSessions(folder ? { dir: existingFolder(folder) } : {});
+      const dir = folder ? existingFolder(folder) : undefined;
+      const known = await listSessions(dir ? { dir } : {});
+      const loaded = this.sessions.list().filter((entry) => entry.sessionId && (!dir || entry.cwd === dir));
+      const all = [
+        ...loaded.filter((entry) => !known.some((s) => s.sessionId === entry.sessionId)).map((entry) => withLoaded(undefined, entry)),
+        ...known.map((info) => withLoaded(info, loaded.find((entry) => entry.sessionId === info.sessionId))),
+      ];
       const needle = search?.toLowerCase();
       const found = needle
         ? all.filter((s) => [s.summary, s.customTitle, s.firstPrompt, s.cwd, s.gitBranch, s.sessionId].some((v) => v?.toLowerCase().includes(needle)))
@@ -354,6 +360,8 @@ export class App {
 
   private async sessionInfo(id: string): Promise<SDKSessionInfo> {
     const info = /^[0-9a-f-]{36}$/i.test(id) ? await getSessionInfo(id) : undefined;
+    const loaded = this.sessions.bySessionId(id);
+    if (loaded) return withLoaded(info, loaded);
     if (!info) throw new Error(`There is no session ${id}. Use list_sessions to find it.`);
     return info;
   }
@@ -465,6 +473,14 @@ function truncate(content: CallToolResult['content']): CallToolResult['content']
 function oneLine(value: string, max: number): string {
   const flat = value.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/** Claude Code reports a session only in part, or not at all, before something was done in it. */
+function withLoaded(info: SDKSessionInfo | undefined, entry: Loaded): SDKSessionInfo;
+function withLoaded(info: SDKSessionInfo, entry: Loaded | undefined): SDKSessionInfo;
+function withLoaded(info: SDKSessionInfo | undefined, entry: Loaded | undefined): SDKSessionInfo {
+  if (!entry) return info!;
+  return { summary: 'New session', lastModified: entry.lastUsed, ...info, sessionId: entry.sessionId!, cwd: info?.cwd ?? entry.cwd };
 }
 
 function describeSession(info: SDKSessionInfo): string {

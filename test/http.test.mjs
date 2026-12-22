@@ -96,6 +96,10 @@ test('drives a session end to end over MCP', async () => {
   assert.match(guide.text, /PINEAPPLE/);
   assert.match(guide.text, /\/example/);
 
+  // Claude Code itself does not report a session before something was done in it.
+  const freshId = guide.text.match(/- Session: (\S+)/)[1];
+  assert.ok((await call('list_sessions')).text.includes(freshId));
+  for (const tool of ['get_session', 'load_session']) assert.ok((await call(tool, { session_id: freshId })).text.includes(`folder: ${box.project}`), tool);
   const { tools } = await client.listTools();
   names = tools.map((tool) => tool.name);
   assert.ok(tools.find((tool) => tool.name === 'Bash').inputSchema.required.includes('duetcode_session'));

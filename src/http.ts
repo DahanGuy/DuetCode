@@ -58,6 +58,8 @@ export function listen(handler: { current: express.Express | null }, server: Htt
     if (handler.current) handler.current(req, res);
     else res.writeHead(503).end();
   });
+  // Longer than proxies keep idle connections, so that none is closed just as it is used again.
+  server.keepAliveTimeout = 10 * 60_000;
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve((server.address() as { port: number }).port));
