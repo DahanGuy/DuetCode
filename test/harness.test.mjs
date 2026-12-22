@@ -94,6 +94,19 @@ test('serializes parallel calls', async () => {
   assert.deepEqual(all.map((r) => textOf(r).slice(0, 2)), ['n1', 'n2', 'n3']);
 });
 
+test('neither does one that arrives around a cancelled call', async () => {
+  for (const pause of [0, 700, 1500]) {
+    let task = await harness.callTool('Bash', { command: 'echo bg; sleep 1', description: 'x', run_in_background: true });
+    if (task.kind === 'permission') task = await harness.resolvePermission(task.ask.id, 'allow');
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    assert.equal((await harness.callTool('Bash', { command: 'touch never', description: 'x' })).kind, 'permission');
+    await harness.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 1600 - pause));
+    assert.equal(box.prompts(), '');
+  }
+  assert.match(textOf(await harness.callTool('Bash', { command: 'echo alive', description: 'x' })), /alive/);
+});
+
 test('the notice of a finished background command does not fire UserPromptSubmit', async () => {
   const background = async (command) => {
     const outcome = await harness.callTool('Bash', { command, description: 'x', run_in_background: true });
@@ -108,8 +121,8 @@ test('the notice of a finished background command does not fire UserPromptSubmit
   // Ones that end at once hit every moment between two requests.
   let seen = '';
   for (let i = 0; i < 15; i++) seen += textOf(await background('echo bg')) + await next('echo one');
-  assert.equal(seen.match(/<task-notification>/g).length, 15);
-  assert.ok(!box.hooks().includes('UserPromptSubmit'));
+  assert.ok(seen.match(/<task-notification>/g).length >= 15); // the long command of an earlier test may add its own
+  assert.equal(box.prompts(), '');
 
   // With a notice still waiting, a typed command must not land in the notice's own turn.
   await background('echo bg; sleep 1');
@@ -121,6 +134,7 @@ test('the notice of a finished background command does not fire UserPromptSubmit
 test('tool hooks ran and agent-loop hooks did not', () => {
   const ran = new Set(box.hooks());
   for (const event of ['SessionStart', 'PreToolUse', 'PostToolUse', 'PermissionRequest']) assert.ok(ran.has(event), event);
+  assert.equal(box.prompts(), '');
   for (const event of LOOP_EVENTS) assert.ok(!ran.has(event), event);
 });
 

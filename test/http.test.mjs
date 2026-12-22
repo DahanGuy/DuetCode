@@ -132,7 +132,7 @@ test('drives a session end to end over MCP', async () => {
   assert.match((await call('Bash', { command: 'pwd', description: 'x' })).text, /\/project/, 'the first session still works after switching');
   assert.match((await call('mcp__echo__shout', { duetcode_session: otherHandle, text: 'x' })).text, /Unknown tool/);
   const overview = await call('status', { duetcode_session: undefined });
-  assert.match(overview.text, /\/other/);
+  assert.match(overview.text, /[\\/]other/);
   assert.ok(!overview.text.includes(otherHandle), 'handles are not handed out');
 
   assert.match((await call('set_permission_mode', { mode: 'bypassPermissions' })).text, /Invalid option/);

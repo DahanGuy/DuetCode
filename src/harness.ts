@@ -227,7 +227,7 @@ export class Harness {
     return this.lanes().flatMap((lane) => (lane.call?.ask ? [{ ask: lane.call.ask, agent: this.agents.get(lane.id) }] : []));
   }
 
-  /** Stops the running call. The turn is reopened by the next operation. */
+  /** Stops the running call. */
   async cancel(agent?: Subagent): Promise<string> {
     const call = (agent?.lane ?? this.main).call;
     if (!call) return 'Nothing is running.';
@@ -243,6 +243,10 @@ export class Harness {
       const results = this.resultCount;
       await this.q.interrupt();
       await this.until(() => this.resultCount > results, 15_000, 'Claude Code did not stop the call in time.');
+      // Reopen at once: without an open turn, a background notice would start one, with hooks on.
+      const mains = this.main.count;
+      if (this.main.notices.size > 0) await this.wait(() => this.main.count > mains, 3_000);
+      if (!this.gateway.isHeld('main')) await this.openTurn();
     });
     return `Cancelled ${call.tool}.`;
   }

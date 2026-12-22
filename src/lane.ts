@@ -48,7 +48,9 @@ export class Lane {
     if (!this.notices.size) return;
     const recent = JSON.stringify(request.messages.slice(-8));
     for (const [id, requests] of this.notices) {
-      if (requests >= 3 || recent.includes(id)) this.notices.delete(id);
+      // The id alone is not enough: the result that says a command was started has it too.
+      const arrived = recent.includes(`<task-id>${id}<`) || recent.includes(`<agent-message from=\\"${id}\\"`);
+      if (arrived || requests >= 5) this.notices.delete(id);
       else this.notices.set(id, requests + 1);
     }
   }

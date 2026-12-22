@@ -48,7 +48,7 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   file('project/CLAUDE.md', 'The secret word is PINEAPPLE.\n');
   file('project/.claude/settings.json', JSON.stringify({
     permissions: { deny: ['Bash(rm *)'], allow: ['Bash(echo *)'] },
-    hooks: { ...Object.fromEntries(EVENTS.map((event) => [event, [{ hooks: [{ type: 'command', command: `echo ${event} >> '${hookLog}'` }] }]])), ...hooks },
+    hooks: { ...Object.fromEntries(EVENTS.map((event) => [event, [{ hooks: [{ type: 'command', command: `echo ${event} >> '${hookLog}'${event === 'UserPromptSubmit' ? `; cat >> '${hookLog}.prompts'` : ''}` }] }]])), ...hooks },
   }));
   file('project/.claude/skills/greet/SKILL.md', '---\nname: greet\ndescription: Greets someone\nargument-hint: <name>\n---\nSay hello to $ARGUMENTS politely.\n');
   file('project/.claude/skills/forked/SKILL.md', '---\nname: forked\ndescription: Runs in a subagent\ncontext: fork\n---\nDo things.\n');
@@ -59,6 +59,8 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   return {
     root, project, seen, file,
     hooks: () => { try { return readFileSync(hookLog, 'utf8').trim().split('\n'); } catch { return []; } },
+    /** What UserPromptSubmit hooks were given. Should stay empty. */
+    prompts: () => { try { return readFileSync(`${hookLog}.prompts`, 'utf8'); } catch { return ''; } },
     cleanup: () => {
       api.close();
       api.closeAllConnections();
