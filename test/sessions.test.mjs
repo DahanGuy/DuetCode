@@ -19,7 +19,7 @@ before(async () => {
     const path = join(box.root, name);
     mkdirSync(join(path, '.claude'), { recursive: true });
     writeFileSync(join(path, '.claude', 'settings.json'), '{"permissions":{"allow":["Bash(echo *)","Bash(pwd)","Bash(sleep *)"]}}');
-    return realpathSync(path);
+    return realpathSync.native(path);
   });
 });
 after(async () => { await Promise.all(open.map((s) => s.close())); box.cleanup(); });
@@ -30,8 +30,8 @@ test('sessions run side by side in their own folders', async () => {
   assert.notEqual(a.handle, b.handle);
   assert.notEqual(a.sessionId, b.sessionId);
   const [inA, inB] = await Promise.all([bash(sessions, a, 'pwd'), bash(sessions, b, 'pwd')]);
-  assert.ok(textOf(inA).startsWith(folders[0]));
-  assert.ok(textOf(inB).startsWith(folders[1]));
+  assert.match(textOf(inA), /\/a(\s|$)/);
+  assert.match(textOf(inB), /\/b(\s|$)/);
 
   // A permission request in one does not hold up the other.
   const ask = await bash(sessions, a, 'touch file');

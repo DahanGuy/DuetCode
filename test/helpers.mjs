@@ -9,7 +9,7 @@ export const LOOP_EVENTS = ['UserPromptSubmit', 'UserPromptExpansion', 'Stop', '
 
 /** A throwaway project, config folder and API. Nothing touches the real ~/.claude. */
 export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'duetcode-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'duetcode-')));
   const project = join(root, 'project');
   const hookLog = join(root, 'hooks.log');
   const file = (path, content) => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), content); };
@@ -43,7 +43,7 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   });
   file('config/.claude.json', JSON.stringify({
     hasCompletedOnboarding: true,
-    projects: { [project]: { hasTrustDialogAccepted: true, mcpServers: { echo: { type: 'stdio', command: process.execPath, args: [fileURLToPath(new URL('echo-mcp.mjs', import.meta.url))] } } } },
+    projects: { [project.replaceAll('\\', '/')]: { hasTrustDialogAccepted: true, mcpServers: { echo: { type: 'stdio', command: process.execPath, args: [fileURLToPath(new URL('echo-mcp.mjs', import.meta.url))] } } } },
   }));
   file('project/CLAUDE.md', 'The secret word is PINEAPPLE.\n');
   file('project/.claude/settings.json', JSON.stringify({
@@ -59,7 +59,11 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   return {
     root, project, seen, file,
     hooks: () => { try { return readFileSync(hookLog, 'utf8').trim().split('\n'); } catch { return []; } },
-    cleanup: () => { api.close(); api.closeAllConnections(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); },
+    cleanup: () => {
+      api.close();
+      api.closeAllConnections();
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch (error) { if (process.platform !== 'win32') throw error; } // Windows keeps folders of running commands locked
+    },
   };
 }
 

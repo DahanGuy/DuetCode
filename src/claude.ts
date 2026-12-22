@@ -49,7 +49,7 @@ export function existingFolder(input: string): string {
     isDirectory = statSync(path).isDirectory();
   } catch { /* reported below */ }
   if (!isDirectory) throw new Error(`The folder "${path}" does not exist. DuetCode cannot create folders; ask the user for an existing one.`);
-  return realpathSync(path);
+  return realpathSync.native(path); // also spells out Windows short names, which Claude Code would take for another folder
 }
 
 /** Whether the user accepted Claude Code's trust prompt for this folder or a parent of it. */

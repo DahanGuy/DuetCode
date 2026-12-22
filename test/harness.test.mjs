@@ -35,7 +35,7 @@ test('runs allowed tools, enforces deny rules, asks for the rest', async () => {
   assert.match(textOf(denied), /denied/);
 
   const target = join(box.project, 'made');
-  const ask = await harness.callTool('Bash', { command: `touch ${target}`, description: 'x' });
+  const ask = await harness.callTool('Bash', { command: 'touch made', description: 'x' });
   assert.equal(ask.kind, 'permission');
   assert.equal(existsSync(target), false);
   await assert.rejects(harness.callTool('Read', { file_path: target }), /still open/);
@@ -43,7 +43,7 @@ test('runs allowed tools, enforces deny rules, asks for the rest', async () => {
   assert.match(textOf(refused), /not now/);
   assert.equal(existsSync(target), false);
 
-  const again = await harness.callTool('Bash', { command: `touch ${target}`, description: 'x' });
+  const again = await harness.callTool('Bash', { command: 'touch made', description: 'x' });
   await harness.resolvePermission(again.ask.id, 'allow');
   assert.equal(existsSync(target), true);
 });
