@@ -11,7 +11,7 @@ after(() => box.cleanup());
 const DRIVER = `
 const { Harness } = await import(process.argv[1]);
 const { findClaude } = await import(process.argv[2]);
-const h = await Harness.start({ claudePath: findClaude(), cwd: process.argv[3], allowBypass: false, returnAsks: true, waitMs: 5000, log: () => {} });
+const h = await Harness.start({ claudePath: findClaude(), cwd: process.argv[3], allowBypass: false, returnAsks: true, waitMs: 5000, idleMs: 3600_000, log: () => {} });
 await h.callTool('Bash', { command: process.argv[4], description: 'x', run_in_background: process.argv[4].startsWith('echo') });
 console.log('ready');
 process.on('SIGTERM', () => { h.close().then(() => process.exit()); });

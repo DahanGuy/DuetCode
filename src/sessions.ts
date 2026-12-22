@@ -1,6 +1,7 @@
 import type { PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import { token, type ApiTool } from './gateway.js';
 import { Harness, type HarnessOptions } from './harness.js';
+import { isActive, type Subagent } from './lane.js';
 
 /** A session some chat has loaded. It keeps its handle while its process is suspended. */
 export interface Loaded {
@@ -22,7 +23,6 @@ export interface Loaded {
 export interface SessionsOptions extends Omit<HarnessOptions, 'cwd' | 'resume' | 'name' | 'permissionMode'> {
   /** Claude Code processes to keep running at once. */
   max: number;
-  idleMs: number;
 }
 
 export interface Target {
@@ -86,6 +86,7 @@ export class Sessions {
   /** Runs work on a session, resuming its process first if needed. */
   async use<T>(handle: string, work: (harness: Harness, entry: Loaded) => Promise<T>): Promise<T> {
     const entry = this.loaded.get(handle);
+    if (!entry && this.agent((agent) => agent.handle === handle)) throw new Error('This tool is for the main chat. A subagent cannot use it.');
     if (!entry) throw new Error('This duetcode_session is not known. DuetCode may have been restarted. Use load_session to load the session of this chat again.');
     entry.users++;
     try {
@@ -99,6 +100,37 @@ export class Sessions {
       entry.users--;
       entry.lastUsed = Date.now();
     }
+  }
+
+  /** Runs work on a subagent for the task that joined it. */
+  async useAgent<T>(handle: string, work: (harness: Harness, agent: Subagent) => Promise<T>): Promise<T> {
+    const found = this.agent((agent) => agent.handle === handle);
+    if (!found) throw new Error('This subagent is not known. It was handed to another task, or DuetCode or its session was restarted. Stop working and mark your task as done.');
+    if (!isActive(found.agent)) throw new Error(`This subagent has ended (${found.agent.status}). Stop working and mark your task as done.`);
+    const { entry, agent } = found;
+    entry.users++;
+    agent.lastUsed = Date.now();
+    try {
+      return await work(entry.harness!, agent);
+    } finally {
+      entry.users--;
+      entry.lastUsed = agent.lastUsed = Date.now();
+    }
+  }
+
+  joinAgent(code: string): Subagent {
+    for (const entry of this.loaded.values()) {
+      const agent = entry.harness?.join(code);
+      if (agent) return agent;
+    }
+    throw new Error('This join code is not valid. It works once. The main chat can get a new one from list_subagents.');
+  }
+
+  private agent(matches: (agent: Subagent) => boolean): { entry: Loaded; agent: Subagent } | undefined {
+    for (const entry of this.loaded.values()) {
+      for (const agent of entry.harness?.agents.values() ?? []) if (matches(agent)) return { entry, agent };
+    }
+    return undefined;
   }
 
   async close(): Promise<void> {
@@ -124,7 +156,7 @@ export class Sessions {
     await entry.harness?.close(); // a process that died
     entry.harness = null;
     await this.makeRoom(entry);
-    const { max: _max, idleMs: _idleMs, ...shared } = this.options;
+    const { max: _max, ...shared } = this.options;
     const harness = await Harness.start({ ...shared, cwd: entry.cwd, resume: entry.sessionId ?? undefined, name, permissionMode: entry.mode });
     entry.harness = harness;
     entry.sessionId = harness.sessionId;

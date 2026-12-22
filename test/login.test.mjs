@@ -16,7 +16,7 @@ before(async () => {
   } }));
   ({ Harness } = await import('../dist/harness.js'));
   const { findClaude } = await import('../dist/claude.js');
-  options = { claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 10_000, log: () => {} };
+  options = { claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 10_000, idleMs: 3600_000, log: () => {} };
 });
 after(async () => { await first?.close(); await second?.close(); box.cleanup(); });
 

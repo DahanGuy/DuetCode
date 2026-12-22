@@ -46,6 +46,7 @@ Run `npm start -- --help` for all options.
 | Start a session | "Create a session in /full/path called Fix login" |
 | Run a command | `/example example_works`, or "run /example with example_works" |
 | Learn about a command | "What does /example take?" |
+| Hand off work | "Have the reviewer subagent check this branch" |
 | Change permissions | "Switch to auto mode" |
 
 ### Several sessions
@@ -60,20 +61,37 @@ After DuetCode restarts, each chat has to load its sessions again.
 
 You can continue the session later in the terminal with `claude --resume`. Do not have it open in both places at once.
 
+### Subagents
+
+Duet can use your Claude Code subagents: the built-in ones, and those in `~/.claude/agents` and `.claude/agents`. Claude Code runs the real subagent, and a Duet task takes the place of its model.
+
+1. Duet calls `start_subagent` and gets a prompt with a join code.
+2. It starts a new Duet task with that prompt. The task calls `join_subagent` and gets a guide made for subagents: the agent's own instructions, its tools, its job, and how to end.
+3. The task works with the subagent's tool limits, permission rules, preloaded skills and hooks. It asks you for permission in the task. You can also answer in the main chat.
+4. It hands in its report with `finish_subagent` and marks itself as done. Duet reads the report with `wait_for_subagent`.
+
+Up to 4 can run at once per session, next to the main chat. They share the folder, so give subagents that edit the same files a worktree. A worktree starts from the default branch, without your uncommitted changes.
+
+- Duet's model does the work. The `model` and `effort` of an agent are ignored.
+- A subagent cannot start subagents.
+- A subagent is stopped when no task joins it within 15 minutes, or when its task is quiet for as long as `--idle` allows. If a task is lost, ask Duet to continue the subagent in a new one.
+- DuetCode cannot see or close Duet tasks. That a task marks itself as done is an instruction to Duet.
+- A skill with `context: fork` runs the same way, but holds up its session until it is finished.
+
 ## What works
 
 | | |
 | --- | --- |
 | Tools | Bash, Read, Edit, Write and the rest, plus your own MCP tools |
-| Hooks | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `PermissionDenied`, `SessionStart`, `SessionEnd` |
+| Hooks | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `PermissionDenied`, `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop` |
 | Permissions | Your allow, ask and deny rules, and every permission mode. `bypassPermissions` needs `--allow-bypass` |
 | Skills and commands | Custom ones, and built-in ones that do not need Claude Code's own model |
 
 Off on purpose:
 
 - `prompt` and `agent` hooks, because they need a model. **If you use one to block tool calls, it does not block anything here.** DuetCode warns when you load a session in a folder with such hooks, and in the result of a call that one applied to. Use a `command` hook or a deny rule instead.
-- Agent-loop hooks (`UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `Interrupt`, `PreCompact`, subagent hooks). Hooks from an administrator's managed settings still run.
-- Subagents and workflows. If a skill asks for a subagent, Duet gets its instructions instead.
+- Agent-loop hooks (`UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `Interrupt`, `PreCompact`). Hooks from an administrator's managed settings still run.
+- Workflows, and the `web-fetch` subagent.
 - Cron, `Monitor`, `/context`, `/compact`, `/clear`, `/model` and others that need Claude Code's loop.
 - Web search and fetch, and your claude.ai connectors. Duet has its own.
 
@@ -81,7 +99,7 @@ Off on purpose:
 
 Duet's own work is billed as Duet usage. Whether work done through a custom connector counts towards the Duet promotional credit is not stated in [the offer](https://support.claude.com/en/articles/18709048-claude-duet-promotional-credit-december-offer). Check Settings > Usage after a short session.
 
-The only model requests DuetCode makes on your Claude Code login come from the auto mode classifier, when you use auto mode.
+The only model requests DuetCode makes on your Claude Code login come from the auto mode classifier, when you use auto mode. It also reviews what subagents did.
 
 ## How it works
 
@@ -93,10 +111,13 @@ Claude Duet --MCP over https--> DuetCode --Agent SDK--> claude (your install)
 
 The Agent SDK has no way to run a single tool, and `claude mcp serve` skips permission rules, hooks and MCP servers. So DuetCode points Claude Code at a gateway on 127.0.0.1 that takes the place of the model. Claude Code asks it what to do next, and the gateway leaves that request open. When Duet calls a tool, the gateway answers with that tool call, Claude Code runs it as usual, and its next request brings the result.
 
-The turn therefore never ends, so `Stop` hooks have no occasion to fire. Hooks are switched off only for the moment a prompt or slash command is submitted, and are on again before any tool runs.
+The turn therefore never ends, so `Stop` hooks have no occasion to fire. Hooks are switched off only for the moments when something is submitted to that turn: a slash command, or Claude Code's own notice that a background command or subagent has ended. No tool call starts until they are on again.
+
+A subagent is a second loop of the same kind. Claude Code starts it, its first request arrives at the gateway with the subagent's id, and that request is left open for the Duet task.
 
 - `src/gateway.ts`: the local gateway
-- `src/harness.ts`: one session, permissions, commands and hook switching
+- `src/harness.ts`: one session, permissions, commands, subagents and hook switching
+- `src/lane.ts`: the state of one loop, main or subagent
 - `src/sessions.ts`: running, suspending and resuming several sessions
 - `src/server.ts`: the MCP tools Duet sees
 - `src/tunnel.ts`: Tailscale Funnel and cloudflared
@@ -109,6 +130,7 @@ The turn therefore never ends, so `Stop` hooks have no occasion to fire. Hooks a
 - Bedrock, Vertex and Foundry logins are not supported, nor a managed setting that fixes `ANTHROPIC_BASE_URL`.
 - Auto mode does not run when `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set. That is Claude Code's rule.
 - Programs started by Bash see the gateway as `ANTHROPIC_BASE_URL`. Scripts that call the Claude API need to set their own.
+- Hooks can only be switched off for a whole session. While subagents work at the same time, a `PostToolUse` hook can be missed if a call has been running for more than 5 seconds and ends in the few milliseconds a notice is delivered. `PreToolUse` hooks are never missed.
 - A request that waits longer than `--wait` seconds returns early, and Duet fetches the result with `wait_for_call`.
 
 ## Tests

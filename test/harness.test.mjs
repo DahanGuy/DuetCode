@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import { LOOP_EVENTS, sandbox, textOf } from './helpers.mjs';
 
 let box, Harness, claudePath, harness;
-const start = (extra = {}) => Harness.start({ claudePath, cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 5_000, log: () => {}, ...extra });
+const start = (extra = {}) => Harness.start({ claudePath, cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 5_000, idleMs: 3600_000, log: () => {}, ...extra });
 
 before(async () => {
   box = await sandbox();
@@ -56,15 +56,7 @@ test('runs MCP tools and remembers a session approval', async () => {
 });
 
 test('refuses hidden tools', async () => {
-  await assert.rejects(harness.callTool('Agent', { prompt: 'x' }), /subagents are disabled/);
-});
-
-test('a skill that forks a subagent is stopped before the API', async () => {
-  const before = box.seen.length;
-  let outcome = await harness.callTool('Skill', { skill: 'forked' });
-  if (outcome.kind === 'permission') outcome = await harness.resolvePermission(outcome.ask.id, 'allow');
-  assert.match(textOf(outcome), /carry out its instructions yourself[\s\S]*Do things\./);
-  assert.equal(box.seen.slice(before).filter((r) => r.body.tools?.length).length, 0);
+  await assert.rejects(harness.callTool('Agent', { prompt: 'x' }), /use start_subagent/);
 });
 
 test('runs prompt, user-only and local commands', async () => {
@@ -100,6 +92,30 @@ test('moves a long command to the background', async () => {
 test('serializes parallel calls', async () => {
   const all = await Promise.all([1, 2, 3].map((n) => harness.callTool('Bash', { command: `echo n${n}`, description: 'x' })));
   assert.deepEqual(all.map((r) => textOf(r).slice(0, 2)), ['n1', 'n2', 'n3']);
+});
+
+test('the notice of a finished background command does not fire UserPromptSubmit', async () => {
+  const background = async (command) => {
+    const outcome = await harness.callTool('Bash', { command, description: 'x', run_in_background: true });
+    return outcome.kind === 'permission' ? harness.resolvePermission(outcome.ask.id, 'allow') : outcome;
+  };
+  const next = async (command) => textOf(await harness.callTool('Bash', { command, description: 'x' }));
+  for (const command of ['echo one', 'rm denied']) { // the next call may also be refused
+    await background('echo bg; sleep 1');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.match(await next(command), /task-notification/, 'the notice arrives');
+  }
+  // Ones that end at once hit every moment between two requests.
+  let seen = '';
+  for (let i = 0; i < 15; i++) seen += textOf(await background('echo bg')) + await next('echo one');
+  assert.equal(seen.match(/<task-notification>/g).length, 15);
+  assert.ok(!box.hooks().includes('UserPromptSubmit'));
+
+  // With a notice still waiting, a typed command must not land in the notice's own turn.
+  await background('echo bg; sleep 1');
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.match((await harness.runCommand('example', 'after_notice')).text, /Example ran with: after_notice/);
+  assert.match(textOf(await harness.callTool('Bash', { command: 'echo fine', description: 'x' })), /fine/);
 });
 
 test('tool hooks ran and agent-loop hooks did not', () => {

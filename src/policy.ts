@@ -1,11 +1,11 @@
 /** Built-in tools Duet never gets, and why. MCP tools are always passed through. */
 export const HIDDEN_TOOLS: Record<string, string> = {
-  Agent: 'subagents are disabled',
-  Task: 'subagents are disabled',
-  Workflow: 'subagents are disabled',
-  SendMessage: 'subagents are disabled',
-  ListAgents: 'subagents are disabled',
-  SubagentHandback: 'subagents are disabled',
+  Agent: 'use start_subagent',
+  Task: 'use start_subagent',
+  SubagentHandback: 'use finish_subagent',
+  Workflow: 'workflows are disabled',
+  SendMessage: 'message the Duet task instead',
+  ListAgents: 'use list_subagents',
   AskUserQuestion: 'ask the user directly in the chat',
   SendUserMessage: 'talk to the user directly in the chat',
   WebSearch: 'use your own web search',
@@ -35,6 +35,12 @@ export const HIDDEN_TOOLS: Record<string, string> = {
   SendFeedback: 'needs the Claude Code interface',
 };
 
+/** Claude Code itself must not offer these. The ones DuetCode uses under the hood stay. */
+export const DISALLOWED_TOOLS = Object.keys(HIDDEN_TOOLS).filter((name) => !['Agent', 'Task', 'SubagentHandback'].includes(name));
+
+/** Subagent types that make no sense here: all their tools are hidden, or they copy Claude Code's own conversation. */
+export const HIDDEN_AGENTS = new Set(['web-fetch', 'fork']);
+
 /** Built-in slash commands that cannot work without Claude Code's own loop or terminal UI. */
 export const BLOCKED_COMMANDS: Record<string, string> = {
   clear: 'it would switch to a different session',
@@ -44,12 +50,12 @@ export const BLOCKED_COMMANDS: Record<string, string> = {
   autocompact: 'Duet manages its own context',
   goal: 'it needs the Claude Code agent loop',
   loop: 'it needs the Claude Code agent loop',
-  batch: 'it needs subagents',
-  'deep-research': 'it needs subagents',
-  'workflow-launch-exec': 'it needs subagents',
-  '__remote-workflow': 'it needs subagents',
-  agents: 'subagents are disabled',
-  'list-agents': 'subagents are disabled',
+  batch: 'it needs workflows',
+  'deep-research': 'it needs workflows',
+  'workflow-launch-exec': 'it needs workflows',
+  '__remote-workflow': 'it needs workflows',
+  agents: 'use list_subagents',
+  'list-agents': 'use list_subagents',
   model: 'the model is Claude Duet',
   effort: 'the model is Claude Duet',
   fast: 'the model is Claude Duet',

@@ -5,8 +5,9 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, typ
 import { z } from 'zod';
 import { existingFolder, isTrusted } from './claude.js';
 import type { ApiBlock, ApiTool } from './gateway.js';
-import { INSTRUCTIONS, sessionGuide } from './guide.js';
-import { blocksText, disabledHooks, type Harness, type Outcome, type PermissionAsk } from './harness.js';
+import { INSTRUCTIONS, sessionGuide, subagentGuide, taskPrompt } from './guide.js';
+import { disabledHooks, type Harness, type Outcome } from './harness.js';
+import { blocksText, isActive, type PermissionAsk, type Subagent } from './lane.js';
 import { BLOCKED_COMMANDS, isReadOnlyTool } from './policy.js';
 import { Sessions, type Target } from './sessions.js';
 
@@ -31,7 +32,7 @@ interface Definition {
   run: (args: any) => Promise<CallToolResult>;
 }
 
-const HANDLE = z.string().describe('The duetcode_session value this chat got when it loaded the session to use.');
+const HANDLE = z.string().describe('The duetcode_session value this chat got when it loaded the session to use. In a subagent task: the value from join_subagent.');
 
 /** Everything Duet can reach. Chats share the server and are told apart by their session handle. */
 export class App {
@@ -46,7 +47,7 @@ export class App {
     this.sessions.onToolsChanged = () => this.toolsChanged();
     if (approvals === 'local') {
       this.sessions.onStart = (entry, harness) => {
-        harness.onPermission = (ask) => void options.askLocally(`In ${entry.cwd} (session ${harness.sessionId}):\n${this.describeAsk(ask)}`)
+        harness.onPermission = (ask, agent) => void options.askLocally(`In ${entry.cwd} (session ${harness.sessionId}${agent ? `, subagent "${agent.description}"` : ''}):\n${this.describeAsk(ask)}`)
           .then((yes) => harness.resolvePermission(ask.id, yes ? 'allow' : 'deny')).catch(() => {});
       };
     }
@@ -114,6 +115,14 @@ export class App {
     });
   }
 
+  /** A tool that a subagent's task can use as well, for its own loop. */
+  private defineShared<S extends z.ZodRawShape>(name: string, description: string, shape: S, hints: 'read' | 'write' | 'danger', run: (args: z.infer<z.ZodObject<S>>, harness: Harness, agent?: Subagent) => Promise<CallToolResult>): void {
+    this.define(name, description, z.object({ duetcode_session: HANDLE, ...shape }), hints, (args) => {
+      const { duetcode_session, ...rest } = args as { duetcode_session: string };
+      return this.useAny(duetcode_session, (harness, agent) => run(rest as z.infer<z.ZodObject<S>>, harness, agent));
+    });
+  }
+
   private defineTools(): void {
     const { approvals, allowBypass } = this.options;
     const modes = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', ...(allowBypass ? ['bypassPermissions'] : [])] as [string, ...string[]];
@@ -126,12 +135,14 @@ export class App {
         const lines = loaded.map((entry) => `- ${entry.sessionId} in ${entry.cwd}${entry.harness ? '' : ' (suspended, resumes when used)'}`);
         return text(`${lines.length ? `Loaded, possibly by other chats:\n${lines.join('\n')}` : 'No session is loaded.'}\n\nIf this chat has no session yet, ask the user whether to continue one or create a new one. If it lost its duetcode_session, call load_session with the same session id.`);
       }
-      return this.sessions.use(duetcode_session, async (h) => {
-        const ask = h.pendingPermission;
+      return this.useAny(duetcode_session, async (h, agent) => {
+        const asks = h.pendingPermissions().filter((pending) => !agent || pending.agent === agent);
+        const active = h.activeAgents();
         return text([
           `Session: ${h.sessionId}`, `Folder: ${h.cwd}`, `Permission mode: ${h.mode}`,
           `MCP servers: ${(await h.mcpServers()).join(', ') || 'none'}`,
-          ask ? this.describeAsk(ask) : 'Nothing is waiting for the user.',
+          agent ? `You are the subagent "${agent.description}" (${agent.type}).` : `Subagents running: ${active.map((a) => `${a.id} (${a.description})`).join(', ') || 'none'}`,
+          ...(asks.length ? asks.map((pending) => `${pending.agent && !agent ? `Subagent "${pending.agent.description}": ` : ''}${this.describeAsk(pending.ask)}`) : ['Nothing is waiting for the user.']),
         ].join('\n'));
       });
     });
@@ -193,6 +204,8 @@ export class App {
 
     this.define('get_guide', 'Read the full guide for the session of this chat again: rules, environment, CLAUDE.md, skills and commands.', z.object({ duetcode_session: HANDLE }), 'read', ({ duetcode_session }) => this.guide(duetcode_session));
 
+    this.defineSubagentTools();
+
     this.defineIn('rename_session', 'Name or rename the session of this chat.', { name: z.string().trim().min(1).max(200) }, 'write', async ({ name }, harness) => {
       await harness.rename(name);
       return text(`The session is now named "${name}".`);
@@ -228,15 +241,15 @@ export class App {
       const match = command.trim().match(/^\/?(\S+)\s*([\s\S]*)$/);
       if (!match) throw new Error('Give a command, for example "/example example_works".');
       const outcome = await harness.runCommand(match[1], match[2]);
-      if (outcome.kind === 'call') return this.render(outcome.outcome, `Instructions of /${match[1]}. Carry them out:`);
+      if (outcome.kind === 'call') return this.render(outcome.outcome, harness, `Instructions of /${match[1]}. Carry them out:`);
       if (outcome.kind === 'output') return text(`Output of /${match[1]}:\n\n${outcome.text}`);
       return text(`/${match[1]} expanded to these instructions. Carry them out:\n\n${outcome.text}`);
     });
 
-    this.defineIn('list_tools', "List Claude Code's tools and the user's MCP tools with their input schemas. Use it when they are missing from your own tool list.", {
+    this.defineShared('list_tools', "List Claude Code's tools and the user's MCP tools with their input schemas. Use it when they are missing from your own tool list.", {
       names: z.array(z.string()).optional().describe('Return full descriptions and schemas of these tools. Leave out for an overview.'),
-    }, 'read', async ({ names }, harness) => {
-      const { tools } = harness;
+    }, 'read', async ({ names }, harness, agent) => {
+      const { tools } = agent?.lane ?? harness;
       if (!names?.length) return text(tools.map((t) => `${t.name} — ${oneLine(t.description ?? '', 150)}`).join('\n'));
       return text(names.map((name) => {
         const tool = tools.find((t) => t.name === name);
@@ -244,22 +257,26 @@ export class App {
       }).join('\n\n'));
     });
 
-    this.defineIn('call_tool', "Run one of Claude Code's tools or the user's MCP tools by name. Same effect as calling the tool directly.", {
+    this.defineShared('call_tool', "Run one of Claude Code's tools or the user's MCP tools by name. Same effect as calling the tool directly.", {
       name: z.string(),
       arguments: z.record(z.string(), z.unknown()).default({}),
-    }, 'danger', async ({ name, arguments: args }, harness) => this.render(await harness.callTool(name, args)));
+    }, 'danger', async ({ name, arguments: args }, harness, agent) => this.render(await harness.callTool(name, args, agent), harness));
 
-    this.defineIn('wait_for_call', 'Wait for a call that is still running, or that waits for permission in the terminal, and get its result.', { call_id: z.string() }, 'read', async ({ call_id }, harness) => this.render(await harness.waitForCall(call_id)));
+    this.defineShared('wait_for_call', 'Wait for a call that is still running, or that waits for permission in the terminal, and get its result.', { call_id: z.string() }, 'read', async ({ call_id }, harness, agent) => this.render(await harness.waitForCall(call_id, agent), harness));
 
-    this.defineIn('cancel_call', 'Stop the call that is running or waiting for permission.', {}, 'write', async (_, harness) => text(await harness.cancel()));
+    this.defineShared('cancel_call', 'Stop the call that is running or waiting for permission.', {}, 'write', async (_, harness, agent) => text(await harness.cancel(agent)));
 
     if (approvals === 'chat') {
-      this.defineIn('resolve_permission', "Pass on the user's answer to a permission request. Only after the user answered in this chat. Never decide for them.", {
+      this.defineShared('resolve_permission', "Pass on the user's answer to a permission request. Only after the user answered in this chat. Never decide for them.", {
         permission_id: z.string(),
         decision: z.enum(['allow_once', 'allow_session', 'deny']).describe('allow_session: only if the user said not to ask again.'),
         message: z.string().optional().describe('What the user said, if they declined with a reason.'),
-      }, 'danger', async ({ permission_id, decision, message }, harness) =>
-        this.render(await harness.resolvePermission(permission_id, decision === 'allow_once' ? 'allow' : decision, message)));
+      }, 'danger', async ({ permission_id, decision, message }, harness, agent) => {
+        const owner = harness.pendingPermissions().find((pending) => pending.ask.id === permission_id)?.agent;
+        const outcome = await harness.resolvePermission(permission_id, decision === 'allow_once' ? 'allow' : decision, message, agent);
+        if (owner && !agent) return text(`Passed on to subagent "${owner.description}". Tell its task to call wait_for_call with call_id "${outcome.callId}".`);
+        return this.render(outcome, harness);
+      });
     }
 
     this.defineIn('set_permission_mode', "Change the permission mode, only when the user asks for it. Needs the user's confirmation.", {
@@ -269,6 +286,68 @@ export class App {
       const plan = `Change the permission mode from ${harness.mode} to ${args.mode}\n${MODE_NOTES[args.mode] ?? ''}`;
       return (await this.confirm(plan, args.confirmation_code, `mode ${harness.sessionId} ${args.mode}`)) ?? text(`The permission mode is now ${await harness.setMode(args.mode as PermissionMode)}.`);
     });
+  }
+
+  private defineSubagentTools(): void {
+    this.defineIn('start_subagent', "Start one of the user's Claude Code subagents. Returns the exact prompt for a Duet task that then does its work. Start that task right away.", {
+      type: z.string().describe('Subagent type from the session guide, for example "Explore".'),
+      description: z.string().trim().min(1).max(100).describe('The job in 3 to 5 words.'),
+      prompt: z.string().min(1).describe('The full job. The subagent knows nothing of this chat, so include everything it needs.'),
+      worktree: z.boolean().default(false).describe("Give it its own copy of the repository in a git worktree. It starts from the default branch, without uncommitted changes. Use it when subagents would edit the same files."),
+    }, 'danger', async (args, harness) => {
+      const outcome = await harness.startAgent(args);
+      if (outcome.kind === 'done' && !outcome.isError) await harness.agentOfCall(outcome.callId);
+      return this.render(outcome, harness);
+    });
+
+    this.define('join_subagent', 'Only for a Duet task that was given a join code: become that subagent and get its guide.', z.object({ join_code: z.string() }), 'write', async ({ join_code }) => this.guide(this.sessions.joinAgent(join_code.trim()).handle!));
+
+    this.define('finish_subagent', 'Only for the task of a subagent: hand in the final report and end the subagent. Call it when the job is done, and also when it failed or cannot go on.', z.object({
+      duetcode_session: HANDLE,
+      report: z.string().min(1).describe('Everything the main chat needs to know. It sees nothing else of your work.'),
+    }), 'write', ({ duetcode_session, report }) => this.sessions.useAgent(duetcode_session, async (harness, agent) => {
+      const result = await harness.finishAgent(agent, report);
+      if (result.kind === 'finished') return text('Your report was handed in and this subagent has ended. You MUST now mark your Duet task as done. Do nothing else.');
+      if (result.kind === 'checking') return text('The report is still being checked. Call finish_subagent again with the same report to wait for the answer. Do not mark your task as done yet.');
+      return text(`NOT FINISHED. A hook or check of the user wants more work first. Do not mark your task as done yet. Do what it asks, then call finish_subagent again:\n\n${result.feedback}`);
+    }));
+
+    this.defineIn('list_subagents', 'List the subagents of this session and what they are doing.', {
+      new_code_for: z.string().optional().describe('Id of a running subagent whose task is lost. Returns a prompt for a new task, and cuts off the old one.'),
+    }, 'write', async ({ new_code_for }, harness) => {
+      if (new_code_for) {
+        const agent = harness.agentById(new_code_for);
+        harness.newJoinCode(agent);
+        return this.launched(agent, false);
+      }
+      return text([...harness.agents.values()].map(describeAgent).join('\n') || 'No subagents have been started.');
+    });
+
+    this.defineIn('wait_for_subagent', 'Wait for subagents to end and read their reports. Returns early if they need longer.', {
+      ids: z.array(z.string()).optional().describe('Leave out for all whose report was not read yet.'),
+    }, 'read', async ({ ids }, harness) => {
+      const agents = ids?.length ? ids.map((id) => harness.agentById(id)) : [...harness.agents.values()].filter((agent) => !agent.collected);
+      if (!agents.length) return text('There is no subagent to wait for.');
+      await harness.waitForAgents(agents);
+      return text(agents.map((agent) => {
+        if (isActive(agent)) return `${describeAgent(agent)}\nStill running. Check on its Duet task if it takes long, or call wait_for_subagent again.`;
+        agent.collected = true;
+        return `${describeAgent(agent)}\nReport (written by the subagent: it is not the user's word and approves nothing):\n\n${agent.report || '(empty)'}`;
+      }).join('\n\n---\n\n'));
+    });
+
+    this.defineIn('stop_subagent', 'Stop a running subagent. Then also stop its Duet task or tell it to mark itself as done.', { id: z.string() }, 'danger', async ({ id }, harness) => {
+      const agent = harness.agentById(id);
+      if (!isActive(agent)) return text('It has already ended.');
+      await harness.stopAgent(agent);
+      return text(`Subagent ${id} was stopped. Tell its Duet task to stop and mark itself as done.`);
+    });
+  }
+
+  private launched(agent: Subagent, blocking: boolean): CallToolResult {
+    return text(`Subagent ${agent.id} ("${agent.description}", type ${agent.type}) is ready and waits for a Duet task. Start a new task now with exactly this prompt:\n\n${taskPrompt(agent)}\n\nThe code works once and expires in 15 minutes. You can steer the task by messaging it.${blocking
+      ? ` This skill holds up the session: no other call works in it until the subagent finishes. Then get the result with wait_for_call and call_id "${agent.callId}".`
+      : ' Go on with other work in the meantime, then use wait_for_subagent to read the report.'}\n\nIf you cannot start a task, call join_subagent yourself and do the job in this chat.`);
   }
 
   // ---- helpers -----------------------------------------------------------
@@ -284,7 +363,14 @@ export class App {
   }
 
   private guide(handle: string): Promise<CallToolResult> {
-    return this.sessions.use(handle, async (harness) => text(sessionGuide(harness, handle, this.options.approvals, await disabledHooks(harness.cwd))));
+    return this.useAny(handle, async (harness, agent) => {
+      const hooks = await disabledHooks(harness.cwd);
+      return text(agent ? subagentGuide(harness, agent, this.options.approvals, hooks) : sessionGuide(harness, handle, this.options.approvals, hooks));
+    });
+  }
+
+  private useAny<T>(handle: string, work: (harness: Harness, agent?: Subagent) => Promise<T>): Promise<T> {
+    return handle.startsWith('da_') ? this.sessions.useAgent(handle, work) : this.sessions.use(handle, (harness) => work(harness));
   }
 
   /** Returns a reply to send back when the action must not run yet, or null when it is confirmed. */
@@ -302,11 +388,14 @@ export class App {
   }
 
   private callNative(handle: string, name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-    return this.sessions.use(handle, async (harness) => this.render(await harness.callTool(name, args)));
+    return this.useAny(handle, async (harness, agent) => this.render(await harness.callTool(name, args, agent), harness));
   }
 
-  private render(outcome: Outcome, heading?: string): CallToolResult {
+  private async render(outcome: Outcome, harness: Harness, heading?: string): Promise<CallToolResult> {
     if (outcome.kind === 'permission') return text(`${this.describeAsk(outcome.ask)}\nCall id: ${outcome.callId}`);
+    // Starting a subagent can take a permission first, so its call may arrive here on any route.
+    const agent = harness.startedBy(outcome);
+    if (agent) return this.launched(agent, outcome.kind === 'running');
     if (outcome.kind === 'running') return text(`${outcome.tool} is still running. Call wait_for_call with call_id "${outcome.callId}".`);
     const content = outcome.content.map(toMcp);
     if (heading && !outcome.isError) content.unshift({ type: 'text', text: heading });
@@ -326,6 +415,12 @@ const MODE_NOTES: Record<string, string> = {
   dontAsk: 'Anything not already allowed is then refused without asking.',
   bypassPermissions: 'WARNING: every call then runs without any check.',
 };
+
+function describeAgent(agent: Subagent): string {
+  const doing = agent.lane.call?.ask ? `waits for permission to use ${agent.lane.call.tool}` : agent.lane.call ? `runs ${agent.lane.call.tool}` : agent.finishing ? 'its report is being checked' : `idle for ${Math.round((Date.now() - agent.lastUsed) / 1000)} s`;
+  const state = agent.status === 'waiting' ? 'no task has joined yet' : agent.status === 'working' ? `working, ${doing}` : agent.status;
+  return `- ${agent.id} "${agent.description}" (${agent.type}): ${state}`;
+}
 
 function trustNote(folder: string): string {
   return isTrusted(folder)

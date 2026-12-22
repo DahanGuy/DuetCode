@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'UserPromptExpansion', 'Stop', 'StopFailure', 'Interrupt', 'SessionStart', 'SessionEnd', 'PreCompact', 'PermissionRequest', 'PermissionDenied'];
+export const EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'UserPromptExpansion', 'Stop', 'StopFailure', 'Interrupt', 'SessionStart', 'SessionEnd', 'PreCompact', 'PermissionRequest', 'PermissionDenied', 'SubagentStart', 'SubagentStop'];
 export const LOOP_EVENTS = ['UserPromptSubmit', 'UserPromptExpansion', 'Stop', 'StopFailure', 'Interrupt', 'PreCompact'];
 
 /** A throwaway project, config folder and API. Nothing touches the real ~/.claude. */
@@ -52,6 +52,8 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   }));
   file('project/.claude/skills/greet/SKILL.md', '---\nname: greet\ndescription: Greets someone\nargument-hint: <name>\n---\nSay hello to $ARGUMENTS politely.\n');
   file('project/.claude/skills/forked/SKILL.md', '---\nname: forked\ndescription: Runs in a subagent\ncontext: fork\n---\nDo things.\n');
+  file('project/.claude/agents/reviewer.md', '---\nname: reviewer\ndescription: Reviews code\ntools: Bash, Read\nskills: greet\nmodel: haiku\n---\nREVIEWER-RULES: be strict.\n');
+  file('project/.claude/agents/worker.md', '---\nname: worker\ndescription: Does work\n---\nWORKER-RULES\n');
   file('project/.claude/commands/example.md', '---\ndescription: Example command\nargument-hint: <thing>\ndisable-model-invocation: true\n---\nExample ran with: $ARGUMENTS. Shell: !`echo hi`\n');
 
   return {

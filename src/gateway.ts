@@ -8,7 +8,8 @@ export const MAIN_MARKER = 'DUETCODE-MAIN-LOOP';
 export interface ApiBlock { type: string; [key: string]: any }
 export interface ApiMessage { role: string; content: string | ApiBlock[] }
 export interface ApiTool { name: string; description?: string; input_schema?: any }
-export interface MainRequest { messages: ApiMessage[]; tools: ApiTool[]; model: string }
+/** The next step of an agent loop: what a model would be asked. */
+export interface LoopRequest { system: string | ApiBlock[]; messages: ApiMessage[]; tools: ApiTool[]; model: string }
 
 export interface SideRequest {
   messages?: ApiMessage[];
@@ -17,7 +18,7 @@ export interface SideRequest {
   output_config?: { format?: { schema?: { properties?: Record<string, unknown> } } };
 }
 
-interface Held { res: http.ServerResponse; body: MainRequest; ping: NodeJS.Timeout }
+interface Held { res: http.ServerResponse; ping: NodeJS.Timeout }
 
 /**
  * A loopback stand-in for the Messages API.
@@ -27,6 +28,9 @@ interface Held { res: http.ServerResponse; body: MainRequest; ping: NodeJS.Timeo
  * through its normal pipeline (hooks, permissions, MCP) and comes back with the result in its next
  * request, which is then held in turn.
  *
+ * Subagents work the same way. Each has its own open request, told apart by the agent id that
+ * Claude Code sends as a header.
+ *
  * The harness decides about every other model request. Only the auto mode classifier is let through
  * to the real API, untouched, with the credentials Claude Code itself attached.
  */
@@ -34,13 +38,13 @@ export class Gateway {
   private readonly secret = randomBytes(24).toString('hex');
   private readonly server = http.createServer((req, res) => void this.handle(req, res));
   private readonly dispatcher = new EnvHttpProxyAgent();
-  private held: Held | null = null;
+  private readonly held = new Map<string, Held>();
 
-  /** Return false to refuse a main-loop request that does not continue the current call. */
-  onMain: (request: MainRequest) => boolean = () => true;
+  /** Return false to refuse a request that does not continue the loop's current call. */
+  onLoop: (loop: string, request: LoopRequest) => boolean = () => true;
 
-  /** Decides whether a request outside the main loop may use the real API. */
-  onSide: (request: SideRequest) => Promise<boolean> = async () => false;
+  /** Decides about a request outside the main loop: hold it as a subagent's loop, send it to the real API, or refuse it. */
+  onSide: (request: SideRequest, agentId: string | undefined) => Promise<'hold' | 'forward' | 'refuse'> = async () => 'refuse';
 
   constructor(private readonly upstream: string, private readonly log: (line: string) => void) {}
 
@@ -55,39 +59,40 @@ export class Gateway {
     return `http://127.0.0.1:${port}/${this.secret}`;
   }
 
-  get isHeld(): boolean {
-    return this.held !== null;
+  isHeld(loop: string): boolean {
+    return this.held.has(loop);
   }
 
-  emitToolUse(id: string, name: string, input: unknown): void {
+  emitToolUse(loop: string, id: string, name: string, input: unknown): void {
     this.answer(
+      loop,
       { type: 'tool_use', id, name, input: {} },
       { type: 'input_json_delta', partial_json: JSON.stringify(input ?? {}) },
       'tool_use',
     );
   }
 
-  /** Ends the turn normally. Hooks must be off, or `Stop` hooks will run. */
-  endTurn(text: string): void {
-    this.answer({ type: 'text', text: '' }, { type: 'text_delta', text }, 'end_turn');
+  /** Ends a loop's turn normally. For the main loop hooks must be off, or `Stop` hooks will run. */
+  endTurn(loop: string, text: string): void {
+    this.answer(loop, { type: 'text', text: '' }, { type: 'text_delta', text }, 'end_turn');
   }
 
   close(): void {
-    this.release();
+    for (const loop of [...this.held.keys()]) this.release(loop);
     this.server.close();
     this.server.closeAllConnections();
     void this.dispatcher.close();
   }
 
-  private release(): Held | null {
-    const held = this.held;
-    this.held = null;
+  private release(loop: string): Held | undefined {
+    const held = this.held.get(loop);
+    this.held.delete(loop);
     if (held) clearInterval(held.ping);
     return held;
   }
 
-  private answer(block: ApiBlock, delta: ApiBlock, stopReason: string): void {
-    const held = this.release();
+  private answer(loop: string, block: ApiBlock, delta: ApiBlock, stopReason: string): void {
+    const held = this.release(loop);
     if (!held) throw new Error('Claude Code is not waiting for input');
     sse(held.res, 'content_block_start', { index: 0, content_block: block });
     sse(held.res, 'content_block_delta', { index: 0, delta });
@@ -97,20 +102,20 @@ export class Gateway {
     held.res.end();
   }
 
-  private hold(res: http.ServerResponse, body: MainRequest): void {
-    this.release()?.res.destroy();
+  private hold(loop: string, res: http.ServerResponse, model: string): void {
+    this.release(loop)?.res.destroy();
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     sse(res, 'message_start', {
       message: {
-        id: `msg_${token(24)}`, type: 'message', role: 'assistant', model: body.model, content: [],
+        id: `msg_${token(24)}`, type: 'message', role: 'assistant', model, content: [],
         stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 },
       },
     });
-    const held: Held = { res, body, ping: setInterval(() => sse(res, 'ping', {}), 10_000) };
-    this.held = held;
+    const held: Held = { res, ping: setInterval(() => sse(res, 'ping', {}), 10_000) };
+    this.held.set(loop, held);
     res.on('close', () => {
       clearInterval(held.ping);
-      if (this.held === held) this.held = null;
+      if (this.held.get(loop) === held) this.held.delete(loop);
     });
   }
 
@@ -132,16 +137,19 @@ export class Gateway {
       if (route !== 'POST /v1/messages') return refuse(res, 404, 'not_found_error', 'Not available in DuetCode.');
 
       const body = JSON.parse(raw.toString('utf8'));
-      if (JSON.stringify(body.system ?? '').includes(MAIN_MARKER)) {
-        const request: MainRequest = { messages: body.messages ?? [], tools: body.tools ?? [], model: body.model };
-        this.hold(res, request);
-        if (!this.onMain(request)) {
-          this.release();
+      const agentId = req.headers['x-claude-code-agent-id'] as string | undefined;
+      const main = JSON.stringify(body.system ?? '').includes(MAIN_MARKER);
+      const verdict = main ? 'hold' : await this.onSide(body, agentId);
+      if (verdict === 'hold') {
+        const loop = main ? 'main' : agentId!;
+        this.hold(loop, res, body.model);
+        if (!this.onLoop(loop, { system: body.system ?? '', messages: body.messages ?? [], tools: body.tools ?? [], model: body.model })) {
+          this.release(loop);
           res.destroy();
         }
         return;
       }
-      if (!(await this.onSide(body))) return refuse(res, 400, 'invalid_request_error', 'Model requests are disabled in DuetCode.');
+      if (verdict === 'refuse') return refuse(res, 400, 'invalid_request_error', 'Model requests are disabled in DuetCode.');
       await this.forward(req, res, path, raw);
     } catch (error) {
       this.log(`gateway: ${(error as Error).message}`);

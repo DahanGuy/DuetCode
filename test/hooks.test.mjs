@@ -11,7 +11,7 @@ before(async () => {
   const mod = await import('../dist/harness.js');
   const { findClaude } = await import('../dist/claude.js');
   disabledHooks = mod.disabledHooks;
-  harness = await mod.Harness.start({ claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 15_000, log: () => {} });
+  harness = await mod.Harness.start({ claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 15_000, idleMs: 3600_000, log: () => {} });
 });
 after(async () => { await harness?.close(); box.cleanup(); });
 
