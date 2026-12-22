@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -8,17 +8,21 @@ import { OwnerAuth } from './auth.js';
 import { claudeVersion, findClaude, isSupported, MIN_CLAUDE } from './claude.js';
 import { createHttpApp, listen } from './http.js';
 import { App } from './server.js';
+import { openCloudflare, openTailscale } from './tunnel.js';
 
 const HELP = `duetcode - let Claude Duet use your local Claude Code as its tools
 
 Usage: duetcode [options]
 
+  --tailscale           Use this machine's Tailscale Funnel address, which stays the same
   --tunnel              Open a temporary public address with cloudflared
   --public-url <url>    Public https address that forwards to this server
   --port <number>       Local port (default 8765)
   --approvals <where>   chat: Duet asks you in the chat (default)
                         local: you answer in this terminal, Duet cannot
   --allow-bypass        Let the bypassPermissions mode be chosen
+  --max-sessions <n>    Sessions running at once (default 8); idle ones are suspended
+  --idle <minutes>      Suspend a session after this long without use (default 60)
   --wait <seconds>      Longest time one request may wait (default 80, max 230)
   --claude <path>       Claude Code to use (default: the one on your PATH)
   --reset-auth          Forget all connected clients and make a new pairing code
@@ -28,7 +32,7 @@ Usage: duetcode [options]
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
-      tunnel: { type: 'boolean' }, 'public-url': { type: 'string' }, port: { type: 'string', default: '8765' },
+      tunnel: { type: 'boolean' }, tailscale: { type: 'boolean' }, 'max-sessions': { type: 'string', default: '8' }, idle: { type: 'string', default: '60' }, 'public-url': { type: 'string' }, port: { type: 'string', default: '8765' },
       approvals: { type: 'string', default: 'chat' }, 'allow-bypass': { type: 'boolean', default: false },
       wait: { type: 'string', default: '80' }, claude: { type: 'string' }, 'reset-auth': { type: 'boolean', default: false },
       verbose: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' },
@@ -38,8 +42,10 @@ async function main(): Promise<void> {
   const { approvals } = values;
   if (approvals !== 'chat' && approvals !== 'local') throw new Error('--approvals must be "chat" or "local".');
   if (approvals === 'local' && !process.stdin.isTTY) throw new Error('--approvals local needs an interactive terminal.');
-  if (values.tunnel && values['public-url']) throw new Error('Use either --tunnel or --public-url.');
+  if ([values.tunnel, values.tailscale, values['public-url']].filter(Boolean).length > 1) throw new Error('Use only one of --tailscale, --tunnel and --public-url.');
   const wait = number('--wait', values.wait, 5, 230);
+  const maxSessions = number('--max-sessions', values['max-sessions'], 1, 100);
+  const idleMs = number('--idle', values.idle, 1, 1440) * 60_000;
   const port = number('--port', values.port, 0, 65535);
 
   const claudePath = findClaude(values.claude);
@@ -48,7 +54,7 @@ async function main(): Promise<void> {
   console.log(`Claude Code ${version} (${claudePath})`);
 
   const app = new App({
-    claudePath, approvals, allowBypass: values['allow-bypass'], waitMs: wait * 1000, askLocally: terminalPrompt(),
+    claudePath, approvals, allowBypass: values['allow-bypass'], waitMs: wait * 1000, maxSessions, idleMs, askLocally: terminalPrompt(),
     log: (line) => { if (values.verbose || /^(session|Claude Code)/.test(line)) console.error(`[duetcode] ${line}`); },
   });
   const handler: { current: Express | null } = { current: null };
@@ -68,8 +74,8 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => stop(0));
 
   let address = values['public-url'] ?? `http://localhost:${bound}`;
-  if (values.tunnel) {
-    const opened = await openTunnel(bound);
+  if (values.tunnel || values.tailscale) {
+    const opened = await (values.tailscale ? openTailscale(bound) : openCloudflare(bound));
     tunnel = opened.process;
     address = opened.url;
     tunnel.once('exit', () => { if (!stopping) console.error('The tunnel closed.'); stop(1); });
@@ -81,7 +87,7 @@ async function main(): Promise<void> {
   handler.current = createHttpApp(app, auth, publicUrl);
 
   console.log(`\nConnector URL:  ${new URL('/mcp', publicUrl)}\nPairing code:   ${auth.pairingCode}\n`);
-  if (publicUrl.protocol !== 'https:') console.log('Claude Duet cannot reach a local address. Use --tunnel or --public-url.\n');
+  if (publicUrl.protocol !== 'https:') console.log('Claude Duet cannot reach a local address. Use --tailscale, --tunnel or --public-url.\n');
   console.log('Anyone with the pairing code can run commands on this computer. Press Ctrl+C to stop.');
 }
 
@@ -89,24 +95,6 @@ function number(name: string, value: string, min: number, max: number): number {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < min || parsed > max) throw new Error(`${name} must be a whole number from ${min} to ${max}.`);
   return parsed;
-}
-
-function openTunnel(port: number): Promise<{ url: string; process: ChildProcess }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('cloudflared', ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let output = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`cloudflared gave no address in 30 seconds.\n${output.slice(-1000)}`)); }, 30_000);
-    child.once('error', () => { clearTimeout(timer); reject(new Error('cloudflared is not installed. See https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/')); });
-    child.once('exit', () => { clearTimeout(timer); reject(new Error(`cloudflared stopped.\n${output.slice(-1000)}`)); });
-    child.stderr!.on('data', (data) => {
-      if (output.length < 100_000) output += data;
-      const url = output.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
-      if (!url) return;
-      clearTimeout(timer);
-      child.removeAllListeners('exit');
-      resolve({ url, process: child });
-    });
-  });
 }
 
 /** Asks one question at a time; anything but "y" declines. */

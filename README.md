@@ -14,23 +14,27 @@ DuetCode puts a door to your shell on the internet. Anyone who has the pairing c
 
 ## Setup
 
-You need Node.js 20.18+, Claude Code 2.1.327+ (signed in, or with an Anthropic API key), and [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or another way to give the server a public https address.
+You need Node.js 20.18+, Claude Code 2.1.327+ (signed in, or with an Anthropic API key), and one way to give the server a public https address:
+
+| | Address | Start with |
+| --- | --- | --- |
+| [Tailscale](https://tailscale.com/download) Funnel | Stays the same | `--tailscale` |
+| [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) | New on every start | `--tunnel` |
+| Your own tunnel or proxy to port 8765 | Yours | `--public-url https://...` |
 
 ```bash
 npm install
 ```
 
 ```bash
-npm start -- --tunnel
+npm start -- --tailscale
 ```
 
 This prints a connector URL and a pairing code. In Claude, open Settings > Connectors, add a custom connector with the URL, and enter the pairing code when asked. Then tell Duet, for example: "Use DuetCode to work in /home/me/project".
 
-`--tunnel` gives a new address on every start, so the connector has to be added again each time. For a fixed address, point your own tunnel or proxy at port 8765 and use:
+With an address that stays the same you do this once. With `--tunnel` the connector has to be added again after every start.
 
-```bash
-npm start -- --public-url https://duetcode.example.com
-```
+The first time you use Funnel, Tailscale may print a link to allow it for your tailnet. DuetCode shows the link and waits. Port 443 of Funnel has to be free, because Claude connects to no other port. Funnel is public: anyone can reach the sign-in page, not only your tailnet. It stops when DuetCode stops.
 
 Run `npm start -- --help` for all options.
 
@@ -44,7 +48,15 @@ Run `npm start -- --help` for all options.
 | Learn about a command | "What does /example take?" |
 | Change permissions | "Switch to auto mode" |
 
-One DuetCode process serves one session. After it is loaded it cannot be switched, only named or renamed. Restart DuetCode for another one, or run a second one on another `--port`. Every Duet chat that uses the connector shares the loaded session.
+### Several sessions
+
+Each Duet chat works in its own session, and one DuetCode process serves them all at the same time. For another session, start a new chat.
+
+When a chat loads a session it gets a private value, `duetcode_session`, that Duet passes with every call. MCP does not tell a server which chat is calling, so this is how chats are kept apart. That a chat stays in its first session is an instruction to Duet, backed by the confirmation you give for every load. DuetCode cannot enforce it, so say no if a chat that already has a session asks to load a different one.
+
+Each session is its own Claude Code process. A session unused for an hour (`--idle`) is suspended, and so is the one unused longest when more than 8 (`--max-sessions`) would run. The next call resumes it. Sessions with a running call, an open permission request or a background task are not suspended. "Do not ask again" approvals end with a suspension.
+
+After DuetCode restarts, each chat has to load its session again.
 
 You can continue the session later in the terminal with `claude --resume`. Do not have it open in both places at once.
 
@@ -59,16 +71,17 @@ You can continue the session later in the terminal with `claude --resume`. Do no
 
 Off on purpose:
 
+- `prompt` and `agent` hooks, because they need a model. **If you use one to block tool calls, it does not block anything here.** DuetCode warns when you load a session in a folder with such hooks, and in the result of a call that one applied to. Use a `command` hook or a deny rule instead.
 - Agent-loop hooks (`UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `Interrupt`, `PreCompact`, subagent hooks). Hooks from an administrator's managed settings still run.
 - Subagents and workflows. If a skill asks for a subagent, Duet gets its instructions instead.
-- Cron, `Monitor`, `/compact`, `/clear`, `/model` and others that need Claude Code's loop.
+- Cron, `Monitor`, `/context`, `/compact`, `/clear`, `/model` and others that need Claude Code's loop.
 - Web search and fetch, and your claude.ai connectors. Duet has its own.
 
 ## Cost
 
 Duet's own work is billed as Duet usage. Whether work done through a custom connector counts towards the Duet promotional credit is not stated in [the offer](https://support.claude.com/en/articles/18709048-claude-duet-promotional-credit-december-offer). Check Settings > Usage after a short session.
 
-DuetCode does not run Claude Code's main model. Three things do make small requests on your normal Claude Code login: the auto mode classifier, `prompt` and `agent` hooks, and token counting for `/context`.
+The only model requests DuetCode makes on your Claude Code login come from the auto mode classifier, when you use auto mode.
 
 ## How it works
 
@@ -83,8 +96,10 @@ The Agent SDK has no way to run a single tool, and `claude mcp serve` skips perm
 The turn therefore never ends, so `Stop` hooks have no occasion to fire. Hooks are switched off only for the moment a prompt or slash command is submitted, and are on again before any tool runs.
 
 - `src/gateway.ts`: the local gateway
-- `src/harness.ts`: the session, permissions, commands and hook switching
+- `src/harness.ts`: one session, permissions, commands and hook switching
+- `src/sessions.ts`: running, suspending and resuming several sessions
 - `src/server.ts`: the MCP tools Duet sees
+- `src/tunnel.ts`: Tailscale Funnel and cloudflared
 - `src/auth.ts`, `src/http.ts`: OAuth and transport
 - `src/guide.ts`: the instructions Duet gets
 - `src/policy.ts`: tools and commands that are turned off

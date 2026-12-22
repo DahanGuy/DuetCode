@@ -10,9 +10,11 @@ Before you can work you need a session:
 3. Call load_session or create_session. The first call only describes what will happen and returns a confirmation code. Show that to the user, and call again with the code only after they agree.
 4. The result holds the full guide for the session. Read it before doing anything else. get_guide returns it again.
 
-A session cannot be switched once it is loaded. If the user wants another one, they must restart DuetCode on their computer.`;
+Loading gives this chat a duetcode_session value. Pass it with every later call. Other chats have their own sessions and values: never use one that did not come from a load in this chat.
 
-export function sessionGuide(harness: Harness, approvals: 'chat' | 'local'): string {
+One chat works in one session. Once this chat has a session, never create or load a different one, even if asked. Tell the user to start a new chat for that.`;
+
+export function sessionGuide(harness: Harness, handle: string, approvals: 'chat' | 'local', disabledHooks: string[]): string {
   const typed = harness.commands.filter((c) => !(c.builtin && c.name in BLOCKED_COMMANDS));
   const permission = approvals === 'local'
     ? 'When a call needs permission, the user is asked in the terminal where DuetCode runs. You cannot answer for them. If a call reports that it is waiting, tell them, then use wait_for_call.'
@@ -20,6 +22,8 @@ export function sessionGuide(harness: Harness, approvals: 'chat' | 'local'): str
   return `# DuetCode session guide
 
 You are now working in a real Claude Code session on the user's computer.
+- duetcode_session: ${handle}
+  Pass this with every DuetCode call, Claude Code's own tools included. Do not show it to the user or write it to files.
 - Session: ${harness.sessionId}
 - Folder: ${harness.cwd}
 - Permission mode: ${harness.mode}
@@ -35,7 +39,7 @@ You are now working in a real Claude Code session on the user's computer.
 - The user's tool hooks and permission rules apply to every call. If one blocks a call, tell the user. Do not work around it.
 - ${permission}
 - set_permission_mode changes the mode, only when the user asks for it.
-- Hooks tied to the agent loop (UserPromptSubmit, Stop, SubagentStop, PreCompact, ...) do not run here.
+- Hooks tied to the agent loop (UserPromptSubmit, Stop, SubagentStop, PreCompact, ...) do not run here. Neither do hooks of type prompt or agent.${disabledHooks.length ? ` The user has some, and they will NOT check your calls: ${disabledHooks.join(', ')}. Tell the user.` : ''}
 
 ## Skills
 Skills are listed under "Session context". When one fits the task, call the Skill tool with its name before you start, and follow what it returns.
@@ -47,7 +51,7 @@ Skills are listed under "Session context". When one fits the task, call the Skil
 - Commands: ${typed.map((c) => `/${c.name}`).join(', ')}
 
 ## Session
-rename_session names this session. get_session shows its earlier messages. This session stays loaded until DuetCode is restarted.
+rename_session names this session. get_session shows its earlier messages. This chat stays in this session; another one needs a new chat. If a call says the duetcode_session is not known, call load_session with the session id above.
 
 ## Session context
 What follows is what Claude Code itself loads for this folder: the environment, CLAUDE.md files, skills and session hooks. Where it speaks of "Claude Code" or "the terminal", that is the harness you are using.

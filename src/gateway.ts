@@ -10,6 +10,13 @@ export interface ApiMessage { role: string; content: string | ApiBlock[] }
 export interface ApiTool { name: string; description?: string; input_schema?: any }
 export interface MainRequest { messages: ApiMessage[]; tools: ApiTool[]; model: string }
 
+export interface SideRequest {
+  messages?: ApiMessage[];
+  tools?: ApiTool[];
+  tool_choice?: { type?: string };
+  output_config?: { format?: { schema?: { properties?: Record<string, unknown> } } };
+}
+
 interface Held { res: http.ServerResponse; body: MainRequest; ping: NodeJS.Timeout }
 
 /**
@@ -20,9 +27,8 @@ interface Held { res: http.ServerResponse; body: MainRequest; ping: NodeJS.Timeo
  * through its normal pipeline (hooks, permissions, MCP) and comes back with the result in its next
  * request, which is then held in turn.
  *
- * One-shot side requests (the auto mode classifier, `prompt` hooks, token counting) go to the real
- * API untouched, with the credentials Claude Code itself attached. Nested agent loops are refused
- * unless the harness recognizes them as an `agent` hook.
+ * The harness decides about every other model request. Only the auto mode classifier is let through
+ * to the real API, untouched, with the credentials Claude Code itself attached.
  */
 export class Gateway {
   private readonly secret = randomBytes(24).toString('hex');
@@ -33,8 +39,8 @@ export class Gateway {
   /** Return false to refuse a main-loop request that does not continue the current call. */
   onMain: (request: MainRequest) => boolean = () => true;
 
-  /** Decides whether a nested agent loop may use the real API. */
-  onNestedLoop: (body: { messages?: ApiMessage[] }) => Promise<boolean> = async () => false;
+  /** Decides whether a request outside the main loop may use the real API. */
+  onSide: (request: SideRequest) => Promise<boolean> = async () => false;
 
   constructor(private readonly upstream: string, private readonly log: (line: string) => void) {}
 
@@ -117,25 +123,25 @@ export class Gateway {
       for await (const chunk of req) chunks.push(chunk as Buffer);
       const raw = Buffer.concat(chunks);
 
-      if (req.method === 'POST' && path.split('?')[0] === '/v1/messages') {
-        const body = JSON.parse(raw.toString('utf8'));
-        if (JSON.stringify(body.system ?? '').includes(MAIN_MARKER)) {
-          const request: MainRequest = { messages: body.messages ?? [], tools: body.tools ?? [], model: body.model };
-          this.hold(res, request);
-          if (!this.onMain(request)) {
-            this.release();
-            res.destroy();
-          }
-          return;
-        }
-        // Free choice among tools means an agent loop: a forked skill or an `agent` hook.
-        // A classifier that forces one specific tool is still a single-shot request.
-        const choice = body.tool_choice?.type;
-        if (body.tools?.length && choice !== 'tool' && !(await this.onNestedLoop(body))) {
-          this.log('refused a nested agent loop');
-          return refuse(res, 400, 'invalid_request_error', 'Subagents and nested agent loops are disabled in DuetCode.');
-        }
+      const route = `${req.method} ${path.split('?')[0]}`;
+      if (route === 'POST /v1/messages/count_tokens') {
+        // Read uses this to size large files. The usual four bytes per token is close enough.
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify({ input_tokens: Math.ceil(raw.length / 4) }));
       }
+      if (route !== 'POST /v1/messages') return refuse(res, 404, 'not_found_error', 'Not available in DuetCode.');
+
+      const body = JSON.parse(raw.toString('utf8'));
+      if (JSON.stringify(body.system ?? '').includes(MAIN_MARKER)) {
+        const request: MainRequest = { messages: body.messages ?? [], tools: body.tools ?? [], model: body.model };
+        this.hold(res, request);
+        if (!this.onMain(request)) {
+          this.release();
+          res.destroy();
+        }
+        return;
+      }
+      if (!(await this.onSide(body))) return refuse(res, 400, 'invalid_request_error', 'Model requests are disabled in DuetCode.');
       await this.forward(req, res, path, raw);
     } catch (error) {
       this.log(`gateway: ${(error as Error).message}`);

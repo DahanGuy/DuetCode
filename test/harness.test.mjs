@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { LOOP_EVENTS, sandbox, textOf } from './helpers.mjs';
@@ -73,9 +73,10 @@ test('runs prompt, user-only and local commands', async () => {
   const example = await harness.runCommand('example', 'example_works');
   assert.equal(example.kind, 'prompt');
   assert.match(example.text, /Example ran with: example_works. Shell: hi/);
-  const context = await harness.runCommand('context', '');
-  assert.equal(context.kind, 'output');
-  assert.match(context.text, /token/i);
+  const usage = await harness.runCommand('usage', '');
+  assert.equal(usage.kind, 'output');
+  assert.match(usage.text, /cost/i);
+  await assert.rejects(harness.runCommand('context', ''), /not available/);
   await assert.rejects(harness.runCommand('clear', ''), /not available/);
   await assert.rejects(harness.runCommand('nope', ''), /no \/nope command/);
   assert.match(textOf(await harness.callTool('Bash', { command: 'echo after', description: 'x' })), /after/);
@@ -107,8 +108,10 @@ test('tool hooks ran and agent-loop hooks did not', () => {
   for (const event of LOOP_EVENTS) assert.ok(!ran.has(event), event);
 });
 
-test('nothing but token counts reached the API', () => {
-  assert.deepEqual(box.seen.filter((r) => !r.url.includes('count_tokens')).map((r) => r.url), []);
+test('nothing reached the API, not even token counts', async () => {
+  writeFileSync(join(box.project, 'big.txt'), 'word and more text\n'.repeat(4000)); // big enough for Read to count
+  assert.match(textOf(await harness.callTool('Read', { file_path: join(box.project, 'big.txt') })), /word and more/);
+  assert.deepEqual(box.seen.map((r) => r.url), []);
 });
 
 test('renames, then resumes the same session with its context', async () => {

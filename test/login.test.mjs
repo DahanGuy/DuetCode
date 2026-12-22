@@ -7,10 +7,8 @@ import { sandbox, textOf } from './helpers.mjs';
 
 let box, Harness, options, first, second;
 before(async () => {
-  box = await sandbox({
-    reply: () => '{"ok": true, "reason": "fine"}',
-    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'prompt', prompt: 'Check $ARGUMENTS' }] }] },
-  });
+  box = await sandbox({ reply: () => '<severity>0</severity>' });
+  delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; // auto mode refuses to run with it
   delete process.env.ANTHROPIC_API_KEY;
   box.file('config/.credentials.json', JSON.stringify({ claudeAiOauth: {
     accessToken: 'sk-ant-oat01-test', refreshToken: 'sk-ant-ort01-test', expiresAt: Date.now() + 8 * 3600_000,
@@ -22,13 +20,13 @@ before(async () => {
 });
 after(async () => { await first?.close(); await second?.close(); box.cleanup(); });
 
-test('side requests carry the claude.ai login, and huge histories still load', async () => {
-  first = await Harness.start(options);
-  assert.match(textOf(await first.callTool('Bash', { command: 'echo one', description: 'x' })), /one/);
-  const hook = box.seen.find((r) => JSON.stringify(r.body).includes('evaluating a hook'));
+test('classifier requests carry the claude.ai login, and huge histories still load', async () => {
+  first = await Harness.start({ ...options, permissionMode: 'auto' });
+  assert.match(textOf(await first.callTool('Bash', { command: 'curl -s http://127.0.0.1:1/; echo one', description: 'x' })), /one/);
+  const [request] = box.seen;
   // Some hosts supply their own login, so do not insist on the one above.
-  assert.match(hook.headers.authorization, /^Bearer \S+/);
-  assert.equal(hook.headers['x-api-key'], undefined);
+  assert.match(request.headers.authorization, /^Bearer \S+/);
+  assert.equal(request.headers['x-api-key'], undefined);
   const id = first.sessionId;
   await first.close();
 

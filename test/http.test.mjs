@@ -9,13 +9,15 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { sandbox, textOf } from './helpers.mjs';
 
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
-let box, base, app, server, auth, client, tokens, clientId;
+let box, base, app, server, auth, client, tokens, clientId, handle;
 const post = (path, body, json) => fetch(base + path, {
   method: 'POST', redirect: 'manual',
   headers: { 'content-type': json ? 'application/json' : 'application/x-www-form-urlencoded' },
   body: json ? JSON.stringify(body) : new URLSearchParams(body),
 });
-const call = async (name, args = {}) => { const r = await client.callTool({ name, arguments: args }); return { text: textOf(r), isError: r.isError }; };
+const call = async (name, args = {}) => {
+  const mine = handle && !/^(create|load|list|get)_sessions?$/.test(name) ? { duetcode_session: handle } : {};
+  const r = await client.callTool({ name, arguments: { ...mine, ...args } }); return { text: textOf(r), isError: r.isError }; };
 
 before(async () => {
   box = await sandbox();
@@ -23,7 +25,7 @@ before(async () => {
   const { OwnerAuth } = await import('../dist/auth.js');
   const { createHttpApp, listen } = await import('../dist/http.js');
   const { findClaude } = await import('../dist/claude.js');
-  app = new App({ claudePath: findClaude(), allowBypass: false, approvals: 'chat', waitMs: 10_000, log: () => {}, askLocally: async () => false });
+  app = new App({ claudePath: findClaude(), allowBypass: false, approvals: 'chat', waitMs: 10_000, maxSessions: 8, idleMs: 3600_000, log: () => {}, askLocally: async () => false });
   const handler = { current: null };
   server = createServer();
   base = `http://localhost:${await listen(handler, server, 0)}`;
@@ -76,7 +78,7 @@ test('drives a session end to end over MCP', async () => {
   assert.match(client.getInstructions(), /create_session/);
   let names = (await client.listTools()).tools.map((tool) => tool.name);
   assert.ok(names.includes('create_session') && !names.includes('Bash'));
-  assert.match((await call('call_tool', { name: 'Bash', arguments: {} })).text, /No session is loaded/);
+  assert.match((await call('call_tool', { name: 'Bash', arguments: {} })).text, /duetcode_session/);
 
   assert.match((await call('create_session', { folder: join(box.root, 'missing') })).text, /does not exist/);
   assert.match((await call('create_session', { folder: 'relative' })).text, /not an absolute path/);
@@ -90,10 +92,15 @@ test('drives a session end to end over MCP', async () => {
 
   const guide = await call('create_session', { folder: box.project, name: 'Via MCP', confirmation_code: code });
   assert.match(guide.text, /session guide/);
+  handle = guide.text.match(/dc_\w+/)[0];
   assert.match(guide.text, /PINEAPPLE/);
   assert.match(guide.text, /\/example/);
 
-  names = (await client.listTools()).tools.map((tool) => tool.name);
+  const { tools } = await client.listTools();
+  names = tools.map((tool) => tool.name);
+  assert.ok(tools.find((tool) => tool.name === 'Bash').inputSchema.required.includes('duetcode_session'));
+  assert.match((await call('Bash', { duetcode_session: undefined, command: 'echo x', description: 'x' })).text, /Pass duetcode_session/);
+  assert.match((await call('Bash', { duetcode_session: 'dc_wrong', command: 'echo x', description: 'x' })).text, /not known/);
   assert.ok(names.includes('Bash') && names.includes('mcp__echo__shout'));
   assert.match((await call('Bash', { command: 'echo native', description: 'x' })).text, /native/);
   assert.match((await call('call_tool', { name: 'Bash', arguments: { command: 'echo dispatched', description: 'x' } })).text, /dispatched/);
@@ -112,8 +119,20 @@ test('drives a session end to end over MCP', async () => {
   assert.match(list.text, /1 session/);
   const id = list.text.match(/id: (\S+)/)[1];
   assert.match((await call('get_session', { session_id: id })).text, /\[Bash /);
-  assert.match((await call('load_session', { session_id: id })).text, /cannot be switched/);
-  assert.match((await call('create_session', { folder: box.project })).text, /cannot be switched/);
+  const join1 = await call('load_session', { session_id: id });
+  assert.match(join1.text, /already loaded in DuetCode/);
+  const joined = await call('load_session', { session_id: id, confirmation_code: join1.text.match(/confirmation_code "(\w+)"/)[1] });
+  assert.ok(joined.text.includes(handle), 'a chat that lost its handle gets it back');
+
+  const second = await call('create_session', { folder: join(box.root, 'other') });
+  const secondGuide = await call('create_session', { folder: join(box.root, 'other'), confirmation_code: second.text.match(/confirmation_code "(\w+)"/)[1] });
+  const otherHandle = secondGuide.text.match(/dc_\w+/)[0];
+  assert.notEqual(otherHandle, handle);
+  assert.match((await call('Bash', { duetcode_session: otherHandle, command: 'pwd', description: 'x' })).text, /\/other/);
+  assert.match((await call('mcp__echo__shout', { duetcode_session: otherHandle, text: 'x' })).text, /Unknown tool/);
+  const overview = await call('status', { duetcode_session: undefined });
+  assert.match(overview.text, /\/other/);
+  assert.ok(!overview.text.includes(otherHandle), 'handles are not handed out');
 
   assert.match((await call('set_permission_mode', { mode: 'bypassPermissions' })).text, /Invalid option/);
   const change = await call('set_permission_mode', { mode: 'acceptEdits' });

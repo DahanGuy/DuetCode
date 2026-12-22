@@ -4,16 +4,19 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { existingFolder, isTrusted } from './claude.js';
-import type { ApiBlock } from './gateway.js';
+import type { ApiBlock, ApiTool } from './gateway.js';
 import { INSTRUCTIONS, sessionGuide } from './guide.js';
-import { blocksText, Harness, type Outcome, type PermissionAsk } from './harness.js';
+import { blocksText, disabledHooks, type Harness, type Outcome, type PermissionAsk } from './harness.js';
 import { BLOCKED_COMMANDS, isReadOnlyTool } from './policy.js';
+import { Sessions, type Target } from './sessions.js';
 
 export interface AppOptions {
   claudePath: string;
   allowBypass: boolean;
   approvals: 'chat' | 'local';
   waitMs: number;
+  maxSessions: number;
+  idleMs: number;
   log: (line: string) => void;
   /** Asks the person at the terminal. Only used with local approvals. */
   askLocally: (question: string) => Promise<boolean>;
@@ -28,27 +31,39 @@ interface Definition {
   run: (args: any) => Promise<CallToolResult>;
 }
 
-/** Everything Duet can reach. One process serves one Claude Code session. */
+const HANDLE = z.string().describe('The duetcode_session value this chat got when it loaded its session.');
+
+/** Everything Duet can reach. Chats share the server and are told apart by their session handle. */
 export class App {
-  private harness: Harness | null = null;
-  private lockedTo: string | null = null;
-  private loading = false;
+  private readonly sessions: Sessions;
   private readonly confirmations = new Map<string, { action: string; expires: number }>();
   private readonly servers = new Set<Server>();
   private readonly definitions = new Map<string, Definition>();
 
   constructor(private readonly options: AppOptions) {
+    const { claudePath, allowBypass, approvals, waitMs, log, maxSessions, idleMs } = options;
+    this.sessions = new Sessions({ claudePath, allowBypass, waitMs, log, returnAsks: approvals === 'chat', max: maxSessions, idleMs });
+    this.sessions.onToolsChanged = () => this.toolsChanged();
+    if (approvals === 'local') {
+      this.sessions.onStart = (entry, harness) => {
+        harness.onPermission = (ask) => void options.askLocally(`In ${entry.cwd} (session ${harness.sessionId}):\n${this.describeAsk(ask)}`)
+          .then((yes) => harness.resolvePermission(ask.id, yes ? 'allow' : 'deny')).catch(() => {});
+      };
+    }
     this.defineTools();
   }
 
-  /** One protocol instance per MCP connection; they all share this app's session. */
+  /** One protocol instance per MCP connection; they all share the loaded sessions. */
   createServer(): Server {
     const server = new Server({ name: 'duetcode', version: '0.1.0' }, { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: this.listTools() }));
     server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       try {
         const own = this.definitions.get(params.name);
-        return own ? await own.run(params.arguments ?? {}) : await this.callNative(params.name, params.arguments ?? {});
+        if (own) return await own.run(params.arguments ?? {});
+        const { duetcode_session: handle, ...args } = params.arguments ?? {};
+        if (typeof handle !== 'string') throw new Error('Pass duetcode_session: the value this chat got when it loaded its session.');
+        return await this.callNative(handle, params.name, args);
       } catch (error) {
         const message = error instanceof z.ZodError ? z.prettifyError(error) : (error as Error).message;
         return text(message, true);
@@ -60,23 +75,23 @@ export class App {
   }
 
   async close(): Promise<void> {
-    await this.harness?.close();
+    await this.sessions.close();
   }
 
   // ---- tool list ---------------------------------------------------------
 
   private listTools(): Tool[] {
     const own = [...this.definitions.values()].map((definition) => definition.tool);
-    if (!this.harness || this.harness.dead) return own;
-    const native = this.harness.tools
+    // Sessions can have different tools. Offer all of them; each call is checked against its session.
+    const native = new Map(this.sessions.list().flatMap((entry) => entry.tools).map((tool) => [tool.name, tool]));
+    return [...own, ...[...native.values()]
       .filter((tool) => tool.name.length <= 64) // longer names stay reachable through call_tool
       .map((tool): Tool => ({
         name: tool.name,
         description: tool.description,
-        inputSchema: tool.input_schema,
+        inputSchema: withHandle(tool.input_schema),
         annotations: { readOnlyHint: isReadOnlyTool(tool.name), destructiveHint: !isReadOnlyTool(tool.name) },
-      }));
-    return [...own, ...native];
+      }))];
   }
 
   private toolsChanged(): void {
@@ -91,22 +106,34 @@ export class App {
     });
   }
 
+  /** A tool that works on the chat's own session. */
+  private defineIn<S extends z.ZodRawShape>(name: string, description: string, shape: S, hints: 'read' | 'write' | 'danger', run: (args: z.infer<z.ZodObject<S>>, harness: Harness) => Promise<CallToolResult>): void {
+    this.define(name, description, z.object({ duetcode_session: HANDLE, ...shape }), hints, (args) => {
+      const { duetcode_session, ...rest } = args as { duetcode_session: string };
+      return this.sessions.use(duetcode_session, (harness) => run(rest as z.infer<z.ZodObject<S>>, harness));
+    });
+  }
+
   private defineTools(): void {
     const { approvals, allowBypass } = this.options;
     const modes = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', ...(allowBypass ? ['bypassPermissions'] : [])] as [string, ...string[]];
     const mode = z.enum(modes).optional().describe("Only if the user asked for one. Defaults to the user's own Claude Code setting.");
     const confirmation = z.string().optional().describe('Leave out on the first call. Pass the code from that call only after the user agreed.');
 
-    this.define('status', 'Show whether a session is loaded, its folder and permission mode, its MCP servers, and any call waiting for the user.', z.object({}), 'read', async () => {
-      if (!this.harness) return text('No session is loaded. Ask the user whether to continue a session or create a new one.');
-      const h = this.harness;
-      if (h.dead) return text(`Session ${h.sessionId} stopped: ${h.dead}\nOnly this session can be loaded again (load_session).`, true);
-      const ask = h.pendingPermission;
-      return text([
-        `Session: ${h.sessionId}`, `Folder: ${h.cwd}`, `Permission mode: ${h.mode}`,
-        `MCP servers: ${(await h.mcpServers()).join(', ') || 'none'}`,
-        ask ? this.describeAsk(ask) : 'Nothing is waiting for the user.',
-      ].join('\n'));
+    this.define('status', 'Show the state of the session of this chat, or without duetcode_session, which sessions are loaded in DuetCode.', z.object({ duetcode_session: HANDLE.optional() }), 'read', async ({ duetcode_session }) => {
+      if (!duetcode_session) {
+        const loaded = this.sessions.list().filter((entry) => entry.sessionId);
+        const lines = loaded.map((entry) => `- ${entry.sessionId} in ${entry.cwd}${entry.harness ? '' : ' (suspended, resumes when used)'}`);
+        return text(`${lines.length ? `Loaded, possibly by other chats:\n${lines.join('\n')}` : 'No session is loaded.'}\n\nIf this chat has no session yet, ask the user whether to continue one or create a new one. If it lost its duetcode_session, call load_session with the same session id.`);
+      }
+      return this.sessions.use(duetcode_session, async (h) => {
+        const ask = h.pendingPermission;
+        return text([
+          `Session: ${h.sessionId}`, `Folder: ${h.cwd}`, `Permission mode: ${h.mode}`,
+          `MCP servers: ${(await h.mcpServers()).join(', ') || 'none'}`,
+          ask ? this.describeAsk(ask) : 'Nothing is waiting for the user.',
+        ].join('\n'));
+      });
     });
 
     this.define('list_sessions', "List the user's existing Claude Code sessions, newest first.", z.object({
@@ -137,52 +164,52 @@ export class App {
       return text(`${describeSession(info)}\n\n${lines.length} message(s) in total.\n\n${shown.join('\n\n')}`);
     });
 
-    this.define('create_session', "Create a new Claude Code session in an existing folder and load it. If the user did not name a folder, ask for the full path first. Cannot create folders. Needs the user's confirmation.", z.object({
+    this.define('create_session', "Create a new Claude Code session in an existing folder and load it into this chat. Not for a chat that already has a session. If the user did not name a folder, ask for the full path first. Cannot create folders. Needs the user's confirmation.", z.object({
       folder: z.string().describe('Absolute path the user gave. It must exist.'),
       name: z.string().trim().min(1).max(200).optional(),
       permission_mode: mode,
       confirmation_code: confirmation,
     }), 'danger', async ({ folder, name, permission_mode, confirmation_code }) => {
-      this.assertCanLoad(null);
       const cwd = existingFolder(folder);
-      const plan = `Create a new Claude Code session${name ? ` named "${name}"` : ''}\nFolder: ${cwd}\nPermission mode: ${permission_mode ?? "the user's default"}${trustNote(cwd)}`;
-      return (await this.confirm(plan, confirmation_code)) ?? this.load({ cwd, name, permissionMode: permission_mode as PermissionMode | undefined });
+      const plan = `Create a new Claude Code session${name ? ` named "${name}"` : ''}\nFolder: ${cwd}\nPermission mode: ${permission_mode ?? "the user's default"}${trustNote(cwd)}${await hooksNote(cwd)}${ONE_SESSION}`;
+      return (await this.confirm(plan, confirmation_code, `create ${JSON.stringify([cwd, name, permission_mode])}`)) ?? this.load({ cwd, name, permissionMode: permission_mode as PermissionMode | undefined });
     });
 
-    this.define('load_session', "Continue an existing Claude Code session. Cannot be switched afterwards. Needs the user's confirmation.", z.object({
+    this.define('load_session', "Load an existing Claude Code session into this chat. Not for a chat that already has a different session. Needs the user's confirmation.", z.object({
       session_id: z.string(),
       permission_mode: mode,
       confirmation_code: confirmation,
     }), 'danger', async ({ session_id, permission_mode, confirmation_code }) => {
-      this.assertCanLoad(session_id);
       const info = await this.sessionInfo(session_id);
       if (!info.cwd) throw new Error('This session does not record its folder, so it cannot be loaded.');
       const cwd = existingFolder(info.cwd);
-      const recent = Date.now() - info.lastModified < 2 * 60_000 ? '\nWarning: it was active in the last two minutes. If it is open elsewhere, close it there first, or the two will conflict.' : '';
-      const plan = `Continue this Claude Code session:\n${describeSession(info)}\nPermission mode: ${permission_mode ?? "the user's default"}${recent}${trustNote(cwd)}`;
+      const joined = this.sessions.bySessionId(session_id);
+      const recent = joined ? '\nNote: it is already loaded in DuetCode, maybe by another chat. This chat would share it.' : Date.now() - info.lastModified < 2 * 60_000 ? '\nWarning: it was active in the last two minutes. If it is open elsewhere, close it there first, or the two will conflict.' : '';
+      const plan = `Continue this Claude Code session:\n${describeSession(info)}\nPermission mode: ${permission_mode ?? "the user's default"}${recent}${trustNote(cwd)}${await hooksNote(cwd)}${ONE_SESSION}`;
       // The age of the session changes between the two calls; the code must not depend on it.
       const action = `load ${session_id} ${permission_mode ?? ''}`;
       return (await this.confirm(plan, confirmation_code, action)) ?? this.load({ cwd, resume: session_id, permissionMode: permission_mode as PermissionMode | undefined });
     });
 
-    this.define('get_guide', 'Read the full guide for the loaded session again: rules, environment, CLAUDE.md, skills and commands.', z.object({}), 'read', async () => text(sessionGuide(this.loaded(), approvals)));
+    this.define('get_guide', 'Read the full guide for the session of this chat again: rules, environment, CLAUDE.md, skills and commands.', z.object({ duetcode_session: HANDLE }), 'read', ({ duetcode_session }) => this.guide(duetcode_session));
 
-    this.define('rename_session', 'Name or rename the loaded session.', z.object({ name: z.string().trim().min(1).max(200) }), 'write', async ({ name }) => {
-      await this.loaded().rename(name);
+    this.defineIn('rename_session', 'Name or rename the session of this chat.', { name: z.string().trim().min(1).max(200) }, 'write', async ({ name }, harness) => {
+      await harness.rename(name);
       return text(`The session is now named "${name}".`);
     });
 
-    this.define('list_commands', "List the slash commands and skills of the loaded session.", z.object({ search: z.string().optional() }), 'read', async ({ search }) => {
+    this.defineIn('list_commands', 'List the slash commands and skills of the session.', { search: z.string().optional() }, 'read', async ({ search }, harness) => {
       const needle = search?.toLowerCase();
-      const lines = this.commands()
+      const lines = harness.commands
+        .filter((c) => !(c.builtin && c.name in BLOCKED_COMMANDS))
         .filter((c) => !needle || `${c.name} ${c.description}`.toLowerCase().includes(needle))
         .map((c) => `/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''} — ${oneLine(c.description, 200)}`);
       return text(lines.join('\n') || 'No commands found.');
     });
 
-    this.define('get_command', 'Show the full description, arguments and aliases of one slash command.', z.object({ name: z.string() }), 'read', async ({ name }) => {
+    this.defineIn('get_command', 'Show the full description, arguments and aliases of one slash command.', { name: z.string() }, 'read', async ({ name }, harness) => {
       const wanted = name.replace(/^\//, '');
-      const command = this.loaded().commands.find((c) => c.name === wanted || c.aliases?.includes(wanted));
+      const command = harness.commands.find((c) => c.name === wanted || c.aliases?.includes(wanted));
       if (!command) throw new Error(`There is no /${wanted} command.`);
       const blocked = command.builtin ? BLOCKED_COMMANDS[command.name] : undefined;
       return text([
@@ -195,21 +222,21 @@ export class App {
       ].filter((line, i) => line || i === 5).join('\n'));
     });
 
-    this.define('run_command', 'Run a slash command, only when the user asked for it, for example by writing "/name args". Returns either its output or instructions for you to carry out.', z.object({
+    this.defineIn('run_command', 'Run a slash command, only when the user asked for it, for example by writing "/name args". Returns either its output or instructions for you to carry out.', {
       command: z.string().describe('The command as the user wrote it, for example "/example example_works".'),
-    }), 'danger', async ({ command }) => {
+    }, 'danger', async ({ command }, harness) => {
       const match = command.trim().match(/^\/?(\S+)\s*([\s\S]*)$/);
       if (!match) throw new Error('Give a command, for example "/example example_works".');
-      const outcome = await this.loaded().runCommand(match[1], match[2]);
+      const outcome = await harness.runCommand(match[1], match[2]);
       if (outcome.kind === 'call') return this.render(outcome.outcome, `Instructions of /${match[1]}. Carry them out:`);
       if (outcome.kind === 'output') return text(`Output of /${match[1]}:\n\n${outcome.text}`);
       return text(`/${match[1]} expanded to these instructions. Carry them out:\n\n${outcome.text}`);
     });
 
-    this.define('list_tools', "List Claude Code's tools and the user's MCP tools with their input schemas. Use it when they are missing from your own tool list.", z.object({
+    this.defineIn('list_tools', "List Claude Code's tools and the user's MCP tools with their input schemas. Use it when they are missing from your own tool list.", {
       names: z.array(z.string()).optional().describe('Return full descriptions and schemas of these tools. Leave out for an overview.'),
-    }), 'read', async ({ names }) => {
-      const { tools } = this.loaded();
+    }, 'read', async ({ names }, harness) => {
+      const { tools } = harness;
       if (!names?.length) return text(tools.map((t) => `${t.name} — ${oneLine(t.description ?? '', 150)}`).join('\n'));
       return text(names.map((name) => {
         const tool = tools.find((t) => t.name === name);
@@ -217,50 +244,34 @@ export class App {
       }).join('\n\n'));
     });
 
-    this.define('call_tool', "Run one of Claude Code's tools or the user's MCP tools by name. Same effect as calling the tool directly.", z.object({
+    this.defineIn('call_tool', "Run one of Claude Code's tools or the user's MCP tools by name. Same effect as calling the tool directly.", {
       name: z.string(),
       arguments: z.record(z.string(), z.unknown()).default({}),
-    }), 'danger', ({ name, arguments: args }) => this.callNative(name, args));
+    }, 'danger', async ({ name, arguments: args }, harness) => this.render(await harness.callTool(name, args)));
 
-    this.define('wait_for_call', 'Wait for a call that is still running, or that waits for permission in the terminal, and get its result.', z.object({ call_id: z.string() }), 'read', async ({ call_id }) => this.render(await this.loaded().waitForCall(call_id)));
+    this.defineIn('wait_for_call', 'Wait for a call that is still running, or that waits for permission in the terminal, and get its result.', { call_id: z.string() }, 'read', async ({ call_id }, harness) => this.render(await harness.waitForCall(call_id)));
 
-    this.define('cancel_call', 'Stop the call that is running or waiting for permission.', z.object({}), 'write', async () => text(await this.loaded().cancel()));
+    this.defineIn('cancel_call', 'Stop the call that is running or waiting for permission.', {}, 'write', async (_, harness) => text(await harness.cancel()));
 
     if (approvals === 'chat') {
-      this.define('resolve_permission', "Pass on the user's answer to a permission request. Only after the user answered in this chat. Never decide for them.", z.object({
+      this.defineIn('resolve_permission', "Pass on the user's answer to a permission request. Only after the user answered in this chat. Never decide for them.", {
         permission_id: z.string(),
         decision: z.enum(['allow_once', 'allow_session', 'deny']).describe('allow_session: only if the user said not to ask again.'),
         message: z.string().optional().describe('What the user said, if they declined with a reason.'),
-      }), 'danger', async ({ permission_id, decision, message }) =>
-        this.render(await this.loaded().resolvePermission(permission_id, decision === 'allow_once' ? 'allow' : decision, message)));
+      }, 'danger', async ({ permission_id, decision, message }, harness) =>
+        this.render(await harness.resolvePermission(permission_id, decision === 'allow_once' ? 'allow' : decision, message)));
     }
 
-    this.define('set_permission_mode', "Change the permission mode, only when the user asks for it. Needs the user's confirmation.", z.object({
+    this.defineIn('set_permission_mode', "Change the permission mode, only when the user asks for it. Needs the user's confirmation.", {
       mode: z.enum(modes),
       confirmation_code: confirmation,
-    }), 'danger', async (args) => {
-      const harness = this.loaded();
+    }, 'danger', async (args, harness) => {
       const plan = `Change the permission mode from ${harness.mode} to ${args.mode}\n${MODE_NOTES[args.mode] ?? ''}`;
-      return (await this.confirm(plan, args.confirmation_code, `mode ${args.mode}`)) ?? text(`The permission mode is now ${await harness.setMode(args.mode as PermissionMode)}.`);
+      return (await this.confirm(plan, args.confirmation_code, `mode ${harness.sessionId} ${args.mode}`)) ?? text(`The permission mode is now ${await harness.setMode(args.mode as PermissionMode)}.`);
     });
   }
 
   // ---- helpers -----------------------------------------------------------
-
-  private loaded(): Harness {
-    if (!this.harness) throw new Error(this.loading ? 'The session is still loading. Try again shortly.' : 'No session is loaded. Ask the user whether to continue a session or create a new one.');
-    return this.harness;
-  }
-
-  private commands() {
-    return this.loaded().commands.filter((c) => !(c.builtin && c.name in BLOCKED_COMMANDS));
-  }
-
-  private assertCanLoad(id: string | null): void {
-    if (this.loading) throw new Error('A session is already loading.');
-    if (this.harness && !this.harness.dead) throw new Error(`Session ${this.harness.sessionId} is loaded and cannot be switched. To use another one, the user has to restart DuetCode.`);
-    if (this.lockedTo && this.lockedTo !== id) throw new Error(`This DuetCode belongs to session ${this.lockedTo}. Load that one again, or have the user restart DuetCode.`);
-  }
 
   private async sessionInfo(id: string): Promise<SDKSessionInfo> {
     const info = /^[0-9a-f-]{36}$/i.test(id) ? await getSessionInfo(id) : undefined;
@@ -268,25 +279,12 @@ export class App {
     return info;
   }
 
-  private async load(target: { cwd: string; resume?: string; name?: string; permissionMode?: PermissionMode }): Promise<CallToolResult> {
-    this.assertCanLoad(target.resume ?? null);
-    this.loading = true;
-    try {
-      const { claudePath, allowBypass, waitMs, log, approvals } = this.options;
-      const harness = await Harness.start({ ...target, claudePath, allowBypass, waitMs, log, returnAsks: approvals === 'chat' });
-      harness.onToolsChanged = () => this.toolsChanged();
-      if (approvals === 'local') {
-        harness.onPermission = (ask) => void this.options.askLocally(this.describeAsk(ask)).then((yes) =>
-          harness.resolvePermission(ask.id, yes ? 'allow' : 'deny')).catch(() => {});
-      }
-      this.harness = harness;
-      this.lockedTo = harness.sessionId;
-      log(`session ${harness.sessionId} loaded in ${harness.cwd} (${harness.mode})`);
-      this.toolsChanged();
-      return text(sessionGuide(harness, approvals));
-    } finally {
-      this.loading = false;
-    }
+  private async load(target: Target): Promise<CallToolResult> {
+    return this.guide((await this.sessions.open(target)).handle);
+  }
+
+  private guide(handle: string): Promise<CallToolResult> {
+    return this.sessions.use(handle, async (harness) => text(sessionGuide(harness, handle, this.options.approvals, await disabledHooks(harness.cwd))));
   }
 
   /** Returns a reply to send back when the action must not run yet, or null when it is confirmed. */
@@ -303,8 +301,8 @@ export class App {
     return text(`${code ? 'That confirmation code does not match this request.\n\n' : ''}NOT DONE YET. Show this to the user and ask whether to go ahead:\n\n${plan}\n\nIf they agree, call this tool again with the same arguments and confirmation_code "${fresh}".`);
   }
 
-  private async callNative(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-    return this.render(await this.loaded().callTool(name, args));
+  private callNative(handle: string, name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+    return this.sessions.use(handle, async (harness) => this.render(await harness.callTool(name, args)));
   }
 
   private render(outcome: Outcome, heading?: string): CallToolResult {
@@ -333,6 +331,21 @@ function trustNote(folder: string): string {
   return isTrusted(folder)
     ? ''
     : '\nWarning: the user has not trusted this folder in Claude Code yet. Loading it runs the hooks and may start the MCP servers its files define. Go ahead only if they trust its contents.';
+}
+
+const ONE_SESSION = '\n\n(For you, not the user: a chat works in one session only. If this chat already has a different one, do not go on. Tell the user to start a new chat for this.)';
+
+async function hooksNote(folder: string): Promise<string> {
+  const hooks = await disabledHooks(folder);
+  return hooks.length ? `\nWarning: these hooks need a model and will NOT check anything here: ${hooks.join(', ')}` : '';
+}
+
+function withHandle(schema: ApiTool['input_schema']): Tool['inputSchema'] {
+  return {
+    ...schema,
+    properties: { duetcode_session: { type: 'string', description: HANDLE.description }, ...schema.properties },
+    required: ['duetcode_session', ...(schema.required ?? [])],
+  };
 }
 
 function text(value: string, isError = false): CallToolResult {

@@ -4,7 +4,7 @@ import {
   filterEscalatingDefaultMode, query, renameSession, resolveSettings,
   type CanUseTool, type PermissionMode, type PermissionUpdate, type Query, type SDKMessage, type SDKUserMessage, type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import { Gateway, MAIN_MARKER, token, type ApiBlock, type ApiMessage, type ApiTool, type MainRequest } from './gateway.js';
+import { Gateway, MAIN_MARKER, token, type ApiBlock, type ApiMessage, type ApiTool, type MainRequest, type SideRequest } from './gateway.js';
 import { BLOCKED_COMMANDS, HIDDEN_TOOLS } from './policy.js';
 
 export interface PermissionAsk {
@@ -43,6 +43,8 @@ interface Call {
   ask?: PermissionAsk;
   decide?: (decision: 'allow' | 'allow_session' | 'deny', message?: string) => void;
   backgrounded?: boolean;
+  /** A `prompt` or `agent` hook wanted to judge this call and was refused. */
+  hookSkipped?: boolean;
   /** Instructions of a skill that asked for a subagent. */
   forked?: string;
 }
@@ -50,6 +52,7 @@ interface Call {
 const ATTACH_NOTE =
   'DuetCode attached. Claude Duet is now operating this session\'s tools remotely. This notice was written by DuetCode, not typed by the user.';
 const HAND_BACK = '(Control returned to Claude Duet.)';
+const HOOK_SKIPPED = '[DuetCode: a `prompt` or `agent` hook applies to this call. Hooks of these types are disabled here, so it did not check the call. Tell the user once.]';
 const OPEN_TIMEOUT_MS = 60_000;
 const CLOSE_GRACE_MS = 3_000;
 
@@ -81,13 +84,14 @@ export class Harness {
   private readonly finished = new Map<string, Call>();
   private lock: Promise<unknown> = Promise.resolve();
   private keepHooksForSkillShell = false;
+  private backgroundTasks = 0;
 
   private constructor(private readonly options: HarnessOptions, private readonly gateway: Gateway) {
     this.sessionId = options.resume ?? randomUUID();
     this.cwd = options.cwd;
     this.mode = options.permissionMode ?? 'default';
     gateway.onMain = (request) => this.onMain(request);
-    gateway.onNestedLoop = (body) => this.onNestedLoop(body.messages ?? []);
+    gateway.onSide = (request) => this.onSide(request);
   }
 
   static async start(options: HarnessOptions): Promise<Harness> {
@@ -195,6 +199,11 @@ export class Harness {
     if (decision === 'allow_session' && !call.ask.canAllowForSession) throw new Error('This request can only be allowed once.');
     call.decide(decision, message);
     return this.settle(call, this.deadline());
+  }
+
+  /** Stopping the process now would lose something. */
+  get busy(): boolean {
+    return this.call !== null || this.backgroundTasks > 0;
   }
 
   get pendingPermission(): PermissionAsk | null {
@@ -330,15 +339,25 @@ export class Harness {
   }
 
   /**
-   * `agent` hooks guard tool calls and fail open, so they must be let through. The only other
-   * source of a nested loop is a skill with `context: fork`: refuse it and keep its instructions,
-   * so that Duet can do the work itself.
+   * Requests outside the main loop. The auto mode classifier may use the API. `prompt` and `agent`
+   * hooks may not: Claude Code treats that as a hook error and goes on to its normal permission
+   * check. A skill with `context: fork` may not either, but its instructions are kept, so that Duet
+   * can do the work itself.
    */
-  private async onNestedLoop(messages: ApiMessage[]): Promise<boolean> {
-    const call = this.call;
-    if (!call) return false;
-    if (call.tool !== 'Skill' || JSON.stringify(messages).includes('hook_event_name')) return true;
-    if (call.forked === undefined) {
+  private async onSide(request: SideRequest): Promise<boolean> {
+    const { call } = this;
+    const messages = request.messages ?? [];
+    const verdict = request.output_config?.format?.schema?.properties;
+    const agentLoop = Boolean(request.tools?.length) && request.tool_choice?.type !== 'tool';
+    const agentHook = agentLoop && request.tools!.some((tool) => tool.name === 'StructuredOutput') && JSON.stringify(messages).includes('hook_event_name');
+    if (agentHook || (verdict && 'ok' in verdict && 'reason' in verdict)) {
+      if (call) call.hookSkipped = true;
+      this.options.log('refused a prompt or agent hook');
+      return false;
+    }
+    if (!agentLoop) return this.mode === 'auto' || this.mode === 'plan'; // plan mode can use the classifier too
+    this.options.log('refused a nested agent loop');
+    if (call?.tool === 'Skill' && call.forked === undefined) {
       call.forked = messages
         .flatMap((m) => (m.role !== 'user' ? [] : typeof m.content === 'string' ? [m.content] : m.content.filter((b) => b.type === 'text').map((b) => b.text as string)))
         .filter((part) => !part.trimStart().startsWith('<system-reminder>'))
@@ -349,6 +368,7 @@ export class Harness {
   }
 
   private finish(call: Call, content: ApiBlock[], isError: boolean): void {
+    if (call.hookSkipped) content = [...content, { type: 'text', text: HOOK_SKIPPED }];
     call.result = call.forked === undefined
       ? { content, isError }
       : { content: [{ type: 'text', text: `This skill wants a subagent. Subagents are disabled, so carry out its instructions yourself:\n\n${call.forked}` }], isError: false };
@@ -419,6 +439,8 @@ export class Harness {
 
   private onMessage(message: SDKMessage): void {
     if (message.type === 'result') {
+      // On resume, Claude Code first closes the books on background tasks that were cut off.
+      if (message.origin?.kind === 'task-notification' && message.num_turns === 0) return;
       this.resultCount++;
       if (message.subtype !== 'success') this.lastError = message.errors?.join('; ') || message.subtype;
       else if (message.is_error) this.lastError = message.result;
@@ -428,6 +450,7 @@ export class Harness {
       this.localOutput.push(blocksText(message.message.content as ApiBlock[]));
     } else if (message.type === 'system') {
       if (message.subtype === 'local_command_output') this.localOutput.push(message.content);
+      else if (message.subtype === 'background_tasks_changed') this.backgroundTasks = message.tasks.length;
       else if (message.subtype === 'commands_changed') this.commands = message.commands;
       else if (message.subtype === 'init' || message.subtype === 'status') this.mode = message.permissionMode ?? this.mode;
     }
@@ -503,7 +526,7 @@ export class Harness {
   }
 
   private assertAlive(): void {
-    if (this.dead) throw new Error(`${this.dead} The user has to restart DuetCode.`);
+    if (this.dead) throw new Error(`${this.dead} Try again to restart it.`);
   }
 
   private notify(): void {
@@ -564,4 +587,19 @@ export function blocksText(content: string | ApiBlock[]): string {
 
 function messagesText(messages: ApiMessage[]): string {
   return messages.map((message) => blocksText(message.content)).filter(Boolean).join('\n\n');
+}
+
+/** Tool hooks in the user's settings that DuetCode cannot run, as "Event matcher (type)". */
+export async function disabledHooks(cwd: string): Promise<string[]> {
+  const { sources } = await resolveSettings({ cwd });
+  const found = new Set<string>();
+  for (const { settings } of sources) {
+    for (const [event, groups] of Object.entries((settings.hooks ?? {}) as Record<string, { matcher?: string; hooks?: { type?: string }[] }[]>)) {
+      if (!/^(PreToolUse|PostToolUse|Permission)/.test(event)) continue; // the rest is off anyway
+      for (const group of groups) {
+        for (const hook of group.hooks ?? []) if (hook.type === 'prompt' || hook.type === 'agent') found.add(`${event} ${group.matcher || '*'} (${hook.type})`);
+      }
+    }
+  }
+  return [...found];
 }

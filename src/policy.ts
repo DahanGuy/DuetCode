@@ -40,6 +40,7 @@ export const BLOCKED_COMMANDS: Record<string, string> = {
   clear: 'it would switch to a different session',
   resume: 'it would switch to a different session',
   compact: 'Duet manages its own context',
+  context: 'Duet manages its own context',
   autocompact: 'Duet manages its own context',
   goal: 'it needs the Claude Code agent loop',
   loop: 'it needs the Claude Code agent loop',
