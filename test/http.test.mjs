@@ -30,7 +30,7 @@ before(async () => {
   auth = new OwnerAuth(new URL('/mcp', base));
   handler.current = createHttpApp(app, auth, new URL(base));
 });
-after(async () => { await client?.close(); app.close(); server.close(); server.closeAllConnections(); box.cleanup(); });
+after(async () => { await client?.close(); await app.close(); server.close(); server.closeAllConnections(); box.cleanup(); });
 
 test('rejects callers without a token and points them to sign-in', async () => {
   const response = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, true);

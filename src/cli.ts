@@ -60,10 +60,9 @@ async function main(): Promise<void> {
   const stop = (code: number) => {
     if (stopping) return;
     stopping = true;
-    app.close();
     tunnel?.kill();
     server.close();
-    setTimeout(() => process.exit(code), 1500);
+    void app.close().finally(() => process.exit(code));
   };
   process.once('SIGINT', () => stop(0));
   process.once('SIGTERM', () => stop(0));

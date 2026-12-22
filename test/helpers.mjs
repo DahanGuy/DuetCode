@@ -57,7 +57,7 @@ export async function sandbox({ reply = () => 'ok', hooks = {} } = {}) {
   return {
     root, project, seen, file,
     hooks: () => { try { return readFileSync(hookLog, 'utf8').trim().split('\n'); } catch { return []; } },
-    cleanup: () => { api.close(); api.closeAllConnections(); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); },
+    cleanup: () => { api.close(); api.closeAllConnections(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); },
   };
 }
 

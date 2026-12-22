@@ -18,9 +18,9 @@ before(async () => {
   } }));
   ({ Harness } = await import('../dist/harness.js'));
   const { findClaude } = await import('../dist/claude.js');
-  options = { claudePath: findClaude(), cwd: box.project, allowBypass: false, waitMs: 10_000, log: () => {} };
+  options = { claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 10_000, log: () => {} };
 });
-after(() => { first?.close(); second?.close(); box.cleanup(); });
+after(async () => { await first?.close(); await second?.close(); box.cleanup(); });
 
 test('side requests carry the claude.ai login, and huge histories still load', async () => {
   first = await Harness.start(options);
@@ -30,8 +30,7 @@ test('side requests carry the claude.ai login, and huge histories still load', a
   assert.match(hook.headers.authorization, /^Bearer \S+/);
   assert.equal(hook.headers['x-api-key'], undefined);
   const id = first.sessionId;
-  first.close();
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await first.close();
 
   // About two million tokens, twice the largest context window.
   const folder = join(process.env.CLAUDE_CONFIG_DIR, 'projects');

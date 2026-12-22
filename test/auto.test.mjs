@@ -10,9 +10,9 @@ before(async () => {
   delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; // auto mode refuses to run with it
   const { Harness } = await import('../dist/harness.js');
   const { findClaude } = await import('../dist/claude.js');
-  harness = await Harness.start({ claudePath: findClaude(), cwd: box.project, allowBypass: false, waitMs: 20_000, log: () => {}, permissionMode: 'auto' });
+  harness = await Harness.start({ claudePath: findClaude(), cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 20_000, log: () => {}, permissionMode: 'auto' });
 });
-after(() => { harness?.close(); box.cleanup(); });
+after(async () => { await harness?.close(); box.cleanup(); });
 
 test('auto mode lets the classifier decide', async () => {
   assert.equal(harness.mode, 'auto');

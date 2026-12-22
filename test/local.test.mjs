@@ -19,7 +19,7 @@ before(async () => {
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([app.createServer().connect(a), client.connect(b)]);
 });
-after(() => { app.close(); box.cleanup(); });
+after(async () => { await app.close(); box.cleanup(); });
 
 test('with local approvals only the person at the terminal can approve', async () => {
   assert.ok(!(await client.listTools()).tools.some((tool) => tool.name === 'resolve_permission'));
@@ -32,11 +32,7 @@ test('with local approvals only the person at the terminal can approve', async (
   answer = true;
   assert.match(await create(), /cannot answer for them/);
 
-  const run = async (file) => {
-    const waiting = await call('Bash', { command: `touch ${file}`, description: 'x' });
-    assert.match(waiting, /asked in the terminal/);
-    return call('wait_for_call', { call_id: waiting.match(/Call id: (\S+)/)[1] });
-  };
+  const run = (file) => call('Bash', { command: `touch ${file}`, description: 'x' });
   await run('yes.txt');
   assert.equal(existsSync(join(box.project, 'yes.txt')), true);
   assert.match(asked.at(-1), /touch yes\.txt/);

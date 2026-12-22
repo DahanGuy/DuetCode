@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   filterEscalatingDefaultMode, query, renameSession, resolveSettings,
@@ -28,6 +29,8 @@ export interface HarnessOptions {
   name?: string;
   permissionMode?: PermissionMode;
   allowBypass: boolean;
+  /** Report a permission request to the caller at once, instead of waiting for it to be answered. */
+  returnAsks: boolean;
   /** How long one MCP request may wait before the call is reported as still running. */
   waitMs: number;
   log: (line: string) => void;
@@ -48,6 +51,7 @@ const ATTACH_NOTE =
   'DuetCode attached. Claude Duet is now operating this session\'s tools remotely. This notice was written by DuetCode, not typed by the user.';
 const HAND_BACK = '(Control returned to Claude Duet.)';
 const OPEN_TIMEOUT_MS = 60_000;
+const CLOSE_GRACE_MS = 3_000;
 
 /** One Claude Code session whose tools are driven from outside. */
 export class Harness {
@@ -63,6 +67,7 @@ export class Harness {
   onPermission: (ask: PermissionAsk) => void = () => {};
 
   private q!: Query;
+  private process: ChildProcess | null = null;
   private readonly input: SDKUserMessage[] = [];
   private wakeInput: () => void = () => {};
   private closed = false;
@@ -102,7 +107,7 @@ export class Harness {
       await harness.boot(await gateway.listen());
       return harness;
     } catch (error) {
-      harness.close();
+      await harness.close();
       throw error;
     }
   }
@@ -146,7 +151,13 @@ export class Harness {
         allowDangerouslySkipPermissions: options.allowBypass,
         disallowedTools: Object.keys(HIDDEN_TOOLS),
         canUseTool: this.canUseTool,
-        stderr: (data) => options.log(`claude: ${data.trimEnd()}`),
+        // Started here rather than by the SDK so that close() can be sure it is gone.
+        spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
+          const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+          child.stderr.on('data', (data) => options.log(`claude: ${String(data).trimEnd()}`));
+          this.process = child;
+          return child;
+        },
       },
     });
     void this.pump();
@@ -231,15 +242,25 @@ export class Harness {
     return (await this.q.mcpServerStatus()).map((server) => `${server.name}: ${server.status}`);
   }
 
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.dead ??= 'The session was closed.';
-    this.call?.decide?.('deny', 'DuetCode is shutting down.');
-    this.wakeInput();
-    this.q?.close();
-    this.gateway.close();
-    this.notify();
+  /** Resolves once Claude Code has exited. SessionEnd hooks get a moment to run. */
+  async close(): Promise<void> {
+    const child = this.process;
+    const exited = new Promise<void>((resolve) => {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once('exit', () => resolve());
+    });
+    if (!this.closed) {
+      this.closed = true;
+      this.dead ??= 'The session was closed.';
+      this.call?.decide?.('deny', 'DuetCode is shutting down.');
+      this.wakeInput();
+      this.q?.close();
+      this.gateway.close();
+      this.notify();
+      const kill = setTimeout(() => child?.kill('SIGKILL'), CLOSE_GRACE_MS);
+      void exited.then(() => clearTimeout(kill));
+    }
+    await exited;
   }
 
   // ---- turn lifecycle ----------------------------------------------------
@@ -339,9 +360,9 @@ export class Harness {
 
   /** Waits for a result or a permission request, and hands long calls back before MCP times out. */
   private async settle(call: Call, deadline: number): Promise<Outcome> {
-    const ready = () => call.result !== undefined || call.ask !== undefined || this.dead !== null;
+    const ready = () => call.result !== undefined || (this.options.returnAsks && call.ask !== undefined) || this.dead !== null;
     let done = await this.wait(ready, deadline - Date.now());
-    if (!done && call.tool === 'Bash' && !call.backgrounded) {
+    if (!done && !call.ask && call.tool === 'Bash' && !call.backgrounded) {
       call.backgrounded = true;
       if (await this.q.backgroundTasks(call.id).catch(() => false)) done = await this.wait(ready, 5_000);
     }

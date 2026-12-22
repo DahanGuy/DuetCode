@@ -59,8 +59,8 @@ export class App {
     return server;
   }
 
-  close(): void {
-    this.harness?.close();
+  async close(): Promise<void> {
+    await this.harness?.close();
   }
 
   // ---- tool list ---------------------------------------------------------
@@ -273,7 +273,7 @@ export class App {
     this.loading = true;
     try {
       const { claudePath, allowBypass, waitMs, log, approvals } = this.options;
-      const harness = await Harness.start({ ...target, claudePath, allowBypass, waitMs, log });
+      const harness = await Harness.start({ ...target, claudePath, allowBypass, waitMs, log, returnAsks: approvals === 'chat' });
       harness.onToolsChanged = () => this.toolsChanged();
       if (approvals === 'local') {
         harness.onPermission = (ask) => void this.options.askLocally(this.describeAsk(ask)).then((yes) =>

@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import { LOOP_EVENTS, sandbox, textOf } from './helpers.mjs';
 
 let box, Harness, claudePath, harness;
-const start = (extra = {}) => Harness.start({ claudePath, cwd: box.project, allowBypass: false, waitMs: 5_000, log: () => {}, ...extra });
+const start = (extra = {}) => Harness.start({ claudePath, cwd: box.project, allowBypass: false, returnAsks: true, waitMs: 5_000, log: () => {}, ...extra });
 
 before(async () => {
   box = await sandbox();
@@ -14,7 +14,7 @@ before(async () => {
   claudePath = (await import('../dist/claude.js')).findClaude();
   harness = await start({ name: 'First name' });
 });
-after(() => { harness?.close(); box.cleanup(); });
+after(async () => { await harness?.close(); box.cleanup(); });
 
 test('loads the session context, tools and commands', () => {
   assert.match(harness.context, /PINEAPPLE/);
@@ -114,7 +114,7 @@ test('nothing but token counts reached the API', () => {
 test('renames, then resumes the same session with its context', async () => {
   await harness.rename('Second name');
   const id = harness.sessionId;
-  harness.close();
+  await harness.close();
   const { getSessionInfo } = await import('@anthropic-ai/claude-agent-sdk');
   assert.equal((await getSessionInfo(id)).customTitle, 'Second name');
   harness = await start({ resume: id });
@@ -127,7 +127,7 @@ test('renames, then resumes the same session with its context', async () => {
 
 test('a resumed terminal session gets its own system prompt and the full history', async () => {
   const id = harness.sessionId;
-  harness.close();
+  await harness.close();
   const before = box.seen.length;
   await new Promise((resolve) => spawn(claudePath, ['-p', '--resume', id, 'hi'], { cwd: box.project, stdio: 'ignore' }).on('exit', resolve));
   const request = box.seen.slice(before).find((r) => r.body.tools?.length);
